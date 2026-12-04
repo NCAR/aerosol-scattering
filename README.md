@@ -26,14 +26,23 @@ scripts/casper/TrainPolyPDFNN.ipynb
 make sure to save the result under the `Save the trained model` subheading and make note of the save tag which can be referenced in other evaluation notebooks and python scripts.
 
 # Model results analysis
-To analyze data from models, set the desired analysis variables in
+To analyze data from models, set the models, evaluation dataset and noise multipliers in
 ```
-evaluate_model.py
+scripts/casper/eval_config/evaluate_model.yml
 ```
 then submit a job using
 ```
 qsub scripts/casper/pbs/run_gpu_model_eval
 ```
+For each model and noise multiplier k, the evaluation inputs get observation noise of
+k times the model's training noise (`train_noise_frac`), and the script writes to `save_path`:
+- `full_aggregate_analysis_<model>_<dataset>_noise<k>x.nc`: per-sample percentile intervals,
+  medians, centroids, PIT values and joint HPD levels
+- `calibration_summary_<model>_<dataset>.nc`: calibration (interval coverage, spread factor,
+  bias) and accuracy (bias and error factors, interval widths in physical units) vs noise multiplier
+- `histogram_data_<model>.nc`: scaled train+valid+test inputs/labels for histogram analysis
+
+A readable calibration summary is also printed to the job log.
 
 
 # Transfer to linux share

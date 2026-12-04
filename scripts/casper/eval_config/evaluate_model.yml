@@ -1,0 +1,38 @@
+# Configuration for scripts/casper/evaluate_model.py
+#   python evaluate_model.py -c eval_config/evaluate_model.yml
+
+save_path: "/glade/derecho/scratch/mhayman/aerosol_poly_nn/output_analysis/"
+model_path: null          # directory with saved models (null: <repo>/models)
+model_name_str: "hyper_best"
+models:
+  - "20260507T072534"     # 3 beta, 0 alpha, all refractive indices
+
+# data used for the evaluation and calibration: 'test' or 'valid'
+eval_dataset: "test"
+# keep every Nth sample.  Use 1 (all samples).  If > 1, choose N coprime with the
+# number of refractive index combinations per original sample (28 = 7 real x 4 imag),
+# otherwise only some combinations are evaluated (e.g. N=20 only evaluates imag index 0).
+sample_stride: 1
+batch_size: 256
+
+# Observation noise added to the evaluation inputs:
+#   x_obs = x + k * sigma_train * eps
+# where sigma_train = log(1 + train_noise_frac) / x_gain from the model's config and
+# k is each noise multiplier.  The same eps draws are used for every k.
+noise_multipliers: [0.0, 0.5, 1.0, 1.5, 2.0]
+noise_seed: 2027
+# optional per-input fractional noise used instead of the model's train_noise_frac
+# (list in input order, e.g. [0.05, 0.05, 0.05, 0.2, 0.2])
+base_noise_frac: null
+
+percentiles: [0.01, 0.05, 0.1, 0.2, 0.8, 0.9, 0.95, 0.99]
+# nominal probabilities for central-interval and HPD coverage
+coverage_levels: [0.6, 0.8, 0.9, 0.98]
+
+# optional ensemble: average PDFs over ensemble_size extra perturbations of the
+# evaluated (noisy) inputs with fractional width ensemble_width.  0 disables.
+ensemble_size: 0
+ensemble_width: 0.5
+
+# save train+valid+test inputs/labels (scaled) once per model for histogram analysis
+save_histogram_data: true

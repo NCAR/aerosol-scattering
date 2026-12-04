@@ -1,68 +1,44 @@
 """
-writes out netcdf files of analyzed data for different ML models
+Evaluate trained PolyPDF models on held-out data: PDF summaries (percentile
+intervals, medians, centroids) and calibration of the predicted distributions
+as a function of observation noise.
+
+For each model and each noise multiplier k in the config, the evaluation inputs
+are perturbed as
+    x_obs = x + k * sigma_train * eps
+(sigma_train from the model's train_noise_frac, or base_noise_frac in the config;
+the same eps for every k) and the model PDF p(y | x_obs) is evaluated.
+
+Outputs (in save_path):
+    full_aggregate_analysis_<model>_<dataset>_noise<k>x.nc
+        per-sample results for one noise multiplier
+    calibration_summary_<model>_<dataset>.nc
+        calibration and accuracy metrics vs noise multiplier
+    histogram_data_<model>.nc   (if save_histogram_data)
+        scaled inputs/labels of train+valid+test for histogram analysis
+
+Usage:
+    python evaluate_model.py -c eval_config/evaluate_model.yml
 """
 
 import os
 import sys
-import torch
-# import logging
-import torch.nn as nn
-# import torch.nn.functional as F
-from torch.utils.data import Dataset,DataLoader
-# from torch.autograd import Variable
-# import torchvision.models as models
+import argparse
+import datetime
 
-import pandas as pd
 import numpy as np
+import torch
 import xarray as xr
-import matplotlib.pyplot as plt
-import datetime
-
-from scipy.special import gamma, gammaln
-
-import copy
-import datetime
 import yaml
-
-import importlib
-
 import tqdm
 
-dirP_str = os.path.join(os.environ['HOME'], 
-                    'Python',
-                    'aerosol-scattering',
-                    'library')
+dirP_str = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'library')
 if dirP_str not in sys.path:
     sys.path.append(dirP_str)
-    
+
 import evid_nn
 import data
-
-save_path = '/glade/derecho/scratch/mhayman/aerosol_poly_nn/output_analysis/'
-
-model_str_lst = [
-    # "20260310T065310",  # 6 beta, 2 alpha all refractive indices
-    # "20260311T110300",  # 3 beta, 2 alpha all refractive indices
-    # "20260429T081154",  # 3 beta, 2 alpha all refractive indices with 30% input error
-    # "20260324T070054",  # 1 beta, 1 alpha 355 nm, all refractive indices
-    # "20260501T064012",  # 1 beta, 1 alpha 355 nm, all refractive indices with 30% input error
-    # "20260327T080000",  # 1 beta, 1 alpha 532 nm, all refractive indices
-    "20260507T072534",  # 3 beta, 0 alpha, all refractive indices
-]
-batch_size = 256
-ensemble_size = 25
-ensemble_width = 0.50 # (observation uncertainty in fraction.  e.g. 0.05 is 5% error)
-override_input_uncertainty = True # if set to True, don't inject noise directly in input data (save it for the ensemble analysis)
-
-is_cuda = torch.cuda.is_available()
-device = torch.device(torch.cuda.current_device()) if is_cuda else torch.device("cpu")
-
-if is_cuda:
-    torch.backends.cudnn.benchmark = True
-
-print(f'Preparing to use device {device}')
-
-current_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+import pdf_analysis
 
 
 def batched_interpolation_with_batched_x(
@@ -152,429 +128,258 @@ def batched_interpolation_with_batched_x(
     return A_interpolated
 
 
-
-percentile_lst = [0.01, 0.05, 0.1, 0.2, 0.8, 0.9, 0.95, 0.99]
-hist_width = 0.01
-example_count = 10
-
-# idx_arr = np.array([18334])
-# idx_arr = np.array([60308, 11462, 44852,  6123, 41998, 50674, 87012, 87725, 87707, 17718])
-idx_arr = np.array([60308, 11462, 44852,  6123, 41998, 50674, 87012, 87725, 87707, 18334, 44305, 44535, 49700, 55717, 55721, 55744,
-        55875, 55960, 56042, 56201, 56414, 56527, 56740, 56798, 56810,
-        56822, 56823, 62837, 65213, 53289])
-
-
-conf_lst = []
-
-r_centroid_arr_lst = []
-n_centroid_arr_lst = []
-r2_centroid_arr_lst = []
-n2_centroid_arr_lst = []
-r_act_arr_lst = []
-n_act_arr_lst = []
-p_model_arr_lst = []
-
-x_rescale_lst = []
-y_rescale_lst = []
-
-label_param_lst_lst = []
-label_wl_lst_lst = []
-
-r_interval_arr_lst = []
-n_interval_arr_lst = []
-
-r_sim_hist_lst_lst = []
-n_sim_hist_lst_lst = []
-
-sim_hist_in_data_lst_lst = []
-
-f_pdf_arr_lst = []
-f_pdf_ens_arr_lst = []
-
-r_ens_centroid_arr_lst = []
-n_ens_centroid_arr_lst = []
-r2_ens_centroid_arr_lst = []
-n2_ens_centroid_arr_lst = []
-r_ens_interval_arr_lst = []
-n_ens_interval_arr_lst = []
+def analyze_pdf(pdf, density_at_truth, y, x_grid, quantiles):
+    """
+    per-sample summaries of a batch of 2D PDFs on the uniform grid x_grid.
+    y: (B, 2) true labels (scaled).  quantiles: (Q,) tensor.
+    returns dict of tensors, '1' = output 1 (dim 1 of pdf), '2' = output 2.
+    """
+    cdf1, cdf2 = pdf_analysis.marginal_cdfs(pdf, x_grid)
+    mom = pdf_analysis.marginal_moments(pdf, x_grid)
+    return {
+        'q1': batched_interpolation_with_batched_x(x_grid, cdf1, quantiles),
+        'q2': batched_interpolation_with_batched_x(x_grid, cdf2, quantiles),
+        'mean1': mom['mean1'], 'mean2': mom['mean2'],
+        'second1': mom['second1'], 'second2': mom['second2'],
+        'pit1': pdf_analysis.cdf_at(cdf1, x_grid, y[:, 0]),
+        'pit2': pdf_analysis.cdf_at(cdf2, x_grid, y[:, 1]),
+        'hpd': pdf_analysis.hpd_level(pdf, x_grid, density_at_truth),
+    }
 
 
-for m_idx, model_str in enumerate(model_str_lst):
-    print(f"loading model {m_idx+1} of {len(model_str_lst)}")
-    conf_reload, model_reload = evid_nn.load_poly_nn_model(model_str,name_str='hyper_best',device=device)
-    x_scaler = evid_nn.rescale(0,1)
-    x_scaler.set_config(**conf_reload['save_model']['x_scaler'])
-    y_scaler = evid_nn.rescale(0,1)
-    y_scaler.set_config(**conf_reload['save_model']['y_scaler'])
-
-    x_rescale_lst.append(x_scaler)
-    y_rescale_lst.append(y_scaler)
-
-    conf_lst.append(conf_reload)
-    conf = conf_reload
-    dtype = model_reload.dtype
-
-    nc_attrs = {'model':model_str}
-
-    if m_idx == 0:
-        intrp_tnsr = torch.tensor(percentile_lst,dtype=dtype,device=device)
-
-    
-    label_param_lst = []
-    label_wl_lst = []
-    
-    if 'extinction_coefficient' in conf_reload['data']['wavelength_inputs']:
-        label_param_lst.append(r"$\alpha$")
-        wl_key='extinction_coefficient'
-    if 'backscatter_coefficient' in conf_reload['data']['wavelength_inputs']:
-        label_param_lst.append(r"$\beta$")
-        wl_key='backscatter_coefficient'
-
-    for wl in conf_reload['data']['wavelength_inputs'][wl_key]['wavelength_lst']:
-        label_wl_lst.append(str(int(wl*1e9)))
-
-    label_param_lst_lst.append(label_param_lst)
-    label_wl_lst_lst.append(label_wl_lst)
+def summarize(res, ln_gain, levels, percentiles):
+    """
+    calibration and accuracy metrics for one noise multiplier.
+    res: dict of concatenated numpy arrays from analyze_pdf (+ 'y').
+    ln_gain: (2,) scaled-label -> natural log conversion factors.
+    returns dict of arrays with a leading output dimension (2,) where relevant.
+    """
+    n_lvl = len(levels)
+    out = {k: [] for k in ['coverage', 'pit_mean_offset', 'z_mean', 'spread_factor', 'pit_var_ratio', 'pit_ks',
+                           'median_bias_factor', 'median_abs_error_factor', 'interval_width_factor']}
+    for o in (1, 2):
+        m = pdf_analysis.calibration_metrics(res[f'pit{o}'], levels)
+        for k in m:
+            out[k].append(m[k])
+        # quantile columns: [percentiles..., 0.5, (1-c)/2 and (1+c)/2 for each level]
+        q = res[f'q{o}']
+        npct = len(percentiles)
+        dln = (res['y'][:, o-1] - q[:, npct]) * ln_gain[o-1]   # ln(true) - ln(predicted median)
+        out['median_bias_factor'].append(np.exp(np.median(dln)))
+        out['median_abs_error_factor'].append(np.exp(np.median(np.abs(dln))))
+        widths = [(q[:, npct+2+2*i] - q[:, npct+1+2*i]) * ln_gain[o-1] for i in range(n_lvl)]
+        out['interval_width_factor'].append(np.array([np.exp(np.median(w)) for w in widths]))
+    out = {k: np.array(v) for k, v in out.items()}
+    out['hpd_coverage'], out['hpd_ks'] = pdf_analysis.hpd_coverage(res['hpd'], levels)
+    return out
 
 
-    ### Load Data ###
-    # this is repeated because rescaling could theoretically be different between models
-    
-    override_validation = False  # forces the validation data to be split from training
+def print_summary(summ, k, output_names, levels, prefix=''):
+    lv = '/'.join(f'{int(round(100*c))}' for c in levels)
+    print(f'\n{prefix}noise multiplier {k:g}')
+    for o, name in enumerate(output_names):
+        cov = '/'.join(f'{100*c:.0f}' for c in summ['coverage'][o])
+        print(f'  {name}:')
+        print(f'    median bias (truth / predicted median): x{summ["median_bias_factor"][o]:.3f}'
+              f'   typical error: x{summ["median_abs_error_factor"][o]:.3f}')
+        print(f'    central interval width ({lv}%): ' +
+              ', '.join(f'x{w:.2f}' for w in summ['interval_width_factor'][o]))
+        print(f'    coverage of nominal {lv}% intervals: {cov}%')
+        print(f'    spread factor (1 = calibrated, >1 too narrow): {summ["spread_factor"][o]:.3f}'
+              f'   bias in predicted std: {summ["z_mean"][o]:+.3f}   PIT KS: {summ["pit_ks"][o]:.3f}')
+    cov = '/'.join(f'{100*c:.0f}' for c in summ['hpd_coverage'])
+    print(f'  joint HPD coverage of nominal {lv}% regions: {cov}%   KS: {summ["hpd_ks"]:.3f}')
 
-    rank = 0
-    trial = False
-    
-    
-    # device = torch.device(f"cuda:{rank % torch.cuda.device_count()}") if torch.cuda.is_available() else torch.device("cpu")
-    # torch.cuda.set_device(rank % torch.cuda.device_count())
-    # if conf['model']['dtype'] == 'float32':
-    #     dtype = torch.float32
-    # elif conf['model']['dtype'] == 'float64':
-    #     dtype = torch.float64
-    # else:
-    #     dtype = torch.float
-    
-    # Config settings
-    # seed = 1000 if "seed" not in conf else conf["seed"]
-    # seed_everything(seed)
-    
-    
-    ds = xr.open_dataset(os.path.join(conf['data']['data_path'],conf['data']['data_file']))
-    
-    train_batch_size = conf['data']['batch_size']
-    valid_batch_size = conf['data']['batch_size']
-    test_batch_size = conf['data']['batch_size']
-    
-    # train_idx = int(np.round(ds.sizes['data_index']*conf['data']['train_fraction']))
-    # valid_idx = train_idx+int(np.round(ds.sizes['data_index']*conf['data']['valid_fraction']))
-    # test_idx = train_idx+int(np.round(ds.sizes['data_index']*conf['data']['test_fraction']))
-    
-    train_input_arr, train_label_arr, input_str_lst, output_str_lst, input_frac_uncertainty = data.build_training_array(ds,conf)
 
-    
-    training_input_noise = np.log(1+np.array(input_frac_uncertainty)[np.newaxis,:])/x_scaler.gain 
-    if override_input_uncertainty:
-        training_input_noise = training_input_noise*0.0
-    conf['data']['training_input_noise'] = torch.tensor(training_input_noise,dtype=dtype,device=device)
-    
-    if not override_validation:
-        valid_ds = xr.open_dataset(os.path.join(conf['data']['valid_data_path'],conf['data']['valid_data_file']))
-        
-        valid_input_arr, valid_label_arr, _, _, _ = data.build_training_array(valid_ds,conf)
-        
-        x_train = x_scaler.scale(np.log(train_input_arr.values))
-        x_valid = x_scaler.scale(np.log(valid_input_arr.values))
-        
-        y_train = y_scaler.scale(np.log(train_label_arr.values))
-        y_valid = y_scaler.scale(np.log(valid_label_arr.values))
+def evaluate_model(model_str, ec, device):
+    current_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conf, model = evid_nn.load_poly_nn_model(model_str, name_str=ec['model_name_str'],
+                                             path=ec.get('model_path'), device=device)
+    model.eval()
+    dtype = model.dtype
+    x_scaler = evid_nn.rescale(0, 1)
+    x_scaler.set_config(**conf['save_model']['x_scaler'])
+    y_scaler = evid_nn.rescale(0, 1)
+    y_scaler.set_config(**conf['save_model']['y_scaler'])
+    x_gain = np.reshape(x_scaler.gain, (1, -1))
+    ln_gain = np.reshape(y_scaler.gain, (-1,))   # scaled label -> ln(label)
+
+    levels = list(ec['coverage_levels'])
+    percentiles = list(ec['percentiles'])
+    # quantiles evaluated per sample: saved percentiles, the median, and the
+    # bounds of each nominal central interval (for width statistics)
+    q_all = percentiles + [0.5] + [b for c in levels for b in ((1-c)/2, (1+c)/2)]
+    npct = len(percentiles)
+
+    # ---- evaluation data ----
+    key = {'test': 'test', 'valid': 'valid'}[ec['eval_dataset']]
+    eval_file = os.path.join(conf['data'][f'{key}_data_path'], conf['data'][f'{key}_data_file'])
+    print(f'Evaluating model {model_str} on {eval_file}')
+    eval_in, eval_lab, input_str_lst, output_str_lst, _ = data.build_training_array(xr.open_dataset(eval_file), conf)
+    stride = int(ec.get('sample_stride', 1))
+    sel = slice(None, None, stride)
+    x_eval = x_scaler.scale(np.log(eval_in.values))[sel]
+    y_eval = y_scaler.scale(np.log(eval_lab.values))[sel]
+    sample_coords = {c: eval_lab[c].values[sel] for c in ['real_index_refraction', 'imag_index_refraction',
+                                                          'original_data_index'] if c in eval_lab.coords}
+    n_samp = x_eval.shape[0]
+
+    # ---- observation noise ----
+    if ec.get('base_noise_frac') is not None:
+        base_frac = np.array(ec['base_noise_frac'], dtype=float)
     else:
-        print("validation dataset encountered an error:")
-        print("override_validation=True, so validation is split from training data")
-        # print(str(E))
-        x_train = x_scaler.scale(np.log(train_input_arr.values[:train_idx,:]))
-        x_valid = x_scaler.scale(np.log(train_input_arr.values[train_idx:valid_idx,:]))
-        
-        y_train = y_scaler.scale(np.log(train_label_arr.values[:train_idx,:]))
-        y_valid = y_scaler.scale(np.log(train_label_arr.values[train_idx:valid_idx,:]))
-    
-    
-    cond_args = conf['data']['cond_args']
-    
-    # train_dataset = evid_nn.EvidDataset(x_train,y_train,
-    #                             dtype=dtype,device=device,
-    #                             **cond_args)
-    # valid_dataset = evid_nn.EvidDataset(x_valid,y_valid,
-    #                             dtype=dtype,device=device,
-    #                             **cond_args)
-    # # test_dataset = evid_nn.EvidDataset(x_test,y_test,
-    # #                             dtype=dtype,device=device,
-    # #                             **cond_args)
-    
-    # train_dataloader = DataLoader(train_dataset, batch_size=train_batch_size, shuffle=True)
-    # valid_dataloader = DataLoader(valid_dataset, batch_size=valid_batch_size, shuffle=True)
-    
-    test_data_file = os.path.join(conf['data']['test_data_path'],conf['data']['test_data_file'])
-    print("Evaluting output using data:")
-    print(test_data_file)
+        base_frac = np.array(data.get_input_noise_frac(conf, 'train_noise_frac'))
+    sigma = np.log(1 + base_frac).reshape(1, -1) / x_gain
+    if np.all(sigma == 0) and any(k != 0 for k in ec['noise_multipliers']):
+        print('WARNING: base noise is zero for all inputs; noise multipliers have no effect')
+    eps = np.random.default_rng(ec.get('noise_seed', 2027)).standard_normal(x_eval.shape)
 
-    test_ds = xr.open_dataset(test_data_file)
-    
-    test_input_arr, test_label_arr, _, _, _ = data.build_training_array(test_ds,conf)
-    
-    x_test = x_scaler.scale(np.log(test_input_arr.values))
-    
-    y_test = y_scaler.scale(np.log(test_label_arr.values))
-    
-    test_dataset = evid_nn.EvidDataset(x_test,y_test,
-                                dtype=dtype,device=device,
-                                **cond_args)
-    
-    test_dataloader = DataLoader(test_dataset, batch_size=test_batch_size, shuffle=False)
+    ens_size = int(ec.get('ensemble_size', 0))
+    ens_sigma = torch.tensor(np.log(1 + ec.get('ensemble_width', 0.0)) / x_gain, dtype=dtype, device=device)
 
-    ### End Data Loader ###
+    x_grid = model.x_int.detach()
+    q_tnsr = torch.tensor(q_all, dtype=dtype, device=device)
+    bs = int(ec['batch_size'])
+    os.makedirs(ec['save_path'], exist_ok=True)
+    summaries, ens_summaries = [], []
 
-    # in_data = x_train
-    # out_label = y_train
-    
-    # in_data = x_valid
-    # out_label = y_valid
+    for k in ec['noise_multipliers']:
+        x_obs = x_eval + k * sigma * eps
+        variants = ['single'] + (['ens'] if ens_size > 0 else [])
+        res = {v: {} for v in variants}
+        p_model_lst = []
+        with torch.no_grad():
+            for s in tqdm.tqdm(range(0, n_samp, bs), miniters=100, desc=f'noise x{k:g}'):
+                xb = torch.tensor(x_obs[s:s+bs], dtype=dtype, device=device)
+                yb = torch.tensor(y_eval[s:s+bs], dtype=dtype, device=device)
+                fit_coef = model.net(xb)
+                p_true = model.fpdf(fit_coef, yb)
+                pdf = model.output_pdf(xb)
+                batch_res = {'single': analyze_pdf(pdf, p_true, yb, x_grid, q_tnsr)}
+                p_model_lst.append(p_true.cpu().numpy())
+                if ens_size > 0:
+                    pdf_ens = torch.zeros_like(pdf)
+                    p_true_ens = torch.zeros_like(p_true)
+                    for _ in range(ens_size):
+                        xe = xb + torch.randn_like(xb) * ens_sigma
+                        pdf_ens += model.output_pdf(xe)
+                        p_true_ens += model.fpdf(model.net(xe), yb)
+                    batch_res['ens'] = analyze_pdf(pdf_ens/ens_size, p_true_ens/ens_size, yb, x_grid, q_tnsr)
+                for v in variants:
+                    for name, t in batch_res[v].items():
+                        res[v].setdefault(name, []).append(t.cpu().numpy())
+        for v in variants:
+            res[v] = {name: np.concatenate(a, axis=0) for name, a in res[v].items()}
+            res[v]['y'] = y_eval
+        p_model = np.concatenate(p_model_lst)
 
-    ### Perform example analysis ###
-    # actual sample data
-    # in_data = x_test
-    # out_label = y_test
+        # ---- per-sample output (variable names follow the previous analysis files) ----
+        f32 = lambda a: np.asarray(a, dtype=np.float32)
+        ds = xr.Dataset(coords={'data_index': np.arange(n_samp), 'percentiles': percentiles,
+                                'input_vars': input_str_lst})
+        for c, v in sample_coords.items():
+            ds = ds.assign_coords({c: ('data_index', v)})
+        ds['in_data'] = xr.DataArray(f32(x_obs), dims=('data_index', 'input_vars'),
+                                     attrs={'description': 'scaled NN inputs including the added observation noise'})
+        ds['n_act'] = xr.DataArray(f32(y_eval[:, 0]), dims=('data_index',), attrs={'description': f'actual {output_str_lst[0]} (scaled)'})
+        ds['r_act'] = xr.DataArray(f32(y_eval[:, 1]), dims=('data_index',), attrs={'description': f'actual {output_str_lst[1]} (scaled)'})
+        ds['p_model'] = xr.DataArray(f32(p_model), dims=('data_index',), attrs={'description': 'model PDF at the true label (scaled units)'})
+        for v, pre in [('single', ''), ('ens', 'ens_')]:
+            if v not in res:
+                continue
+            r = res[v]
+            desc = ' (ensemble)' if v == 'ens' else ''
+            for o, lab in ((1, 'n'), (2, 'r')):
+                ds[f'{lab}_{pre}centroid'] = xr.DataArray(f32(r[f'mean{o}']), dims=('data_index',), attrs={'description': f'mean of {output_str_lst[o-1]} marginal (scaled){desc}'})
+                ds[f'{lab}2_{pre}centroid'] = xr.DataArray(f32(r[f'second{o}']), dims=('data_index',), attrs={'description': f'second moment of {output_str_lst[o-1]} marginal (scaled){desc}'})
+                ds[f'{lab}_{pre}interval'] = xr.DataArray(f32(r[f'q{o}'][:, :npct]), dims=('data_index', 'percentiles'), attrs={'description': f'{output_str_lst[o-1]} at each percentile of the marginal CDF (scaled){desc}'})
+                ds[f'{lab}_{pre}median'] = xr.DataArray(f32(r[f'q{o}'][:, npct]), dims=('data_index',), attrs={'description': f'median of {output_str_lst[o-1]} marginal (scaled){desc}'})
+                ds[f'{lab}_{pre}pit'] = xr.DataArray(f32(r[f'pit{o}']), dims=('data_index',), attrs={'description': f'PIT: marginal CDF of {output_str_lst[o-1]} at the true value (uniform if calibrated){desc}'})
+            ds[f'{pre}hpd_level'] = xr.DataArray(f32(r['hpd']), dims=('data_index',), attrs={'description': f'probability mass of the joint HPD region whose boundary passes through the true label (uniform if calibrated){desc}'})
+        if ens_size > 0:
+            ds['ens_std_width'] = xr.DataArray(ens_sigma.cpu().numpy().squeeze(), dims=('input_vars',), attrs={'description': 'standard deviation of ensemble perturbations (scaled inputs)'})
+        ds.attrs.update({'model': model_str, 'eval_dataset': ec['eval_dataset'], 'eval_file': eval_file,
+                         'noise_multiplier': k, 'base_noise_frac': base_frac.tolist(), 'noise_seed': ec.get('noise_seed', 2027),
+                         'sample_stride': stride, 'ensemble_size': ens_size, 'ensemble_width': ec.get('ensemble_width', 0.0),
+                         'inputs': ', '.join(input_str_lst), 'outputs': ', '.join(output_str_lst),
+                         'y_gain': np.reshape(y_scaler.gain, (-1,)).tolist(), 'y_bias': np.reshape(y_scaler.bias, (-1,)).tolist(),
+                         'note': 'scaled labels y relate to physical values by ln(value) = y*y_gain + y_bias',
+                         'file_creation_date': current_time_str})
+        fname = os.path.join(ec['save_path'], f"full_aggregate_analysis_{model_str}_{ec['eval_dataset']}_noise{k:g}x.nc")
+        ds.to_netcdf(fname)
+        print(f'saved {fname}')
 
-    # data for histogram analysis
-    hist_in_data = np.concatenate([x_train,x_valid,x_test],axis=0)
-    hist_out_label = np.concatenate([y_train,y_valid,y_test],axis=0)
+        summaries.append(summarize(res['single'], ln_gain, levels, percentiles))
+        print_summary(summaries[-1], k, output_str_lst, levels)
+        if ens_size > 0:
+            ens_summaries.append(summarize(res['ens'], ln_gain, levels, percentiles))
+            print_summary(ens_summaries[-1], k, output_str_lst, levels, prefix='ENSEMBLE ')
 
-    sample_interval = 20
-    in_data = hist_in_data[::sample_interval,...]
-    out_label = hist_out_label[::sample_interval,...]
+    # ---- calibration summary vs noise multiplier ----
+    dims_o = ('noise_multiplier', 'output')
+    dims_ol = ('noise_multiplier', 'output', 'coverage_level')
+    sds = xr.Dataset(coords={'noise_multiplier': list(ec['noise_multipliers']), 'output': output_str_lst,
+                             'coverage_level': levels})
+    descriptions = {
+        'coverage': (dims_ol, 'fraction of true values inside the nominal central interval of the marginal (calibrated: = coverage_level)'),
+        'interval_width_factor': (dims_ol, 'median ratio upper/lower bound of the nominal central interval in physical units'),
+        'median_bias_factor': (dims_o, 'median over samples of truth / predicted median (>1: model underestimates)'),
+        'median_abs_error_factor': (dims_o, 'median over samples of max(truth/pred, pred/truth) using the predicted median'),
+        'spread_factor': (dims_o, 'std of Phi^-1(PIT): 1 calibrated, >1 predicted spread too narrow, <1 too wide'),
+        'z_mean': (dims_o, 'mean of Phi^-1(PIT): bias in units of the predicted spread (>0: model biased low)'),
+        'pit_mean_offset': (dims_o, 'mean(PIT) - 0.5 (>0: model biased low)'),
+        'pit_var_ratio': (dims_o, '12 var(PIT): 1 calibrated, >1 overconfident'),
+        'pit_ks': (dims_o, 'max |ECDF(PIT) - uniform|'),
+        'hpd_coverage': (('noise_multiplier', 'coverage_level'), 'fraction of true labels inside the nominal joint highest density region (calibrated: = coverage_level)'),
+        'hpd_ks': (('noise_multiplier',), 'max |ECDF(HPD level) - uniform|'),
+    }
+    for pre, summ_lst in [('', summaries), ('ens_', ens_summaries)]:
+        if not summ_lst:
+            continue
+        for name, (dims, desc) in descriptions.items():
+            sds[pre+name] = xr.DataArray(np.stack([s[name] for s in summ_lst]), dims=dims, attrs={'description': desc})
+    sds.attrs.update({'model': model_str, 'eval_dataset': ec['eval_dataset'], 'eval_file': eval_file,
+                      'n_samples': n_samp, 'sample_stride': stride, 'base_noise_frac': base_frac.tolist(),
+                      'noise_seed': ec.get('noise_seed', 2027), 'inputs': ', '.join(input_str_lst),
+                      'file_creation_date': current_time_str})
+    fname = os.path.join(ec['save_path'], f"calibration_summary_{model_str}_{ec['eval_dataset']}.nc")
+    sds.to_netcdf(fname)
+    print(f'saved {fname}')
 
-    # # data for histogram analysis
-    # hist_in_data = np.concatenate([x_train,x_valid,x_test],axis=0)
-    # hist_out_label = np.concatenate([y_train,y_valid,y_test],axis=0)
+    # ---- histogram data (train + valid + test), once per model ----
+    if ec.get('save_histogram_data', False):
+        in_lst, lab_lst = [], []
+        for key in ['data', 'valid_data', 'test_data']:
+            f = os.path.join(conf['data'][f'{key}_path'] if key != 'data' else conf['data']['data_path'],
+                             conf['data'][f'{key}_file'])
+            xi, yl, _, _, _ = data.build_training_array(xr.open_dataset(f), conf)
+            in_lst.append(x_scaler.scale(np.log(xi.values)))
+            lab_lst.append(y_scaler.scale(np.log(yl.values)))
+        hds = xr.Dataset({
+            'hist_in_data': xr.DataArray(np.concatenate(in_lst).astype(np.float32), dims=('total_data_points', 'input_vars'),
+                                         attrs={'description': 'all NN input variables across train, validation and test datasets (scaled, no noise)'}),
+            'hist_out_label': xr.DataArray(np.concatenate(lab_lst).astype(np.float32), dims=('total_data_points', 'output_vars'),
+                                           attrs={'description': 'all NN output labels across train, validation and test datasets (scaled)'})},
+            coords={'input_vars': input_str_lst, 'output_vars': output_str_lst},
+            attrs={'model': model_str, 'file_creation_date': current_time_str})
+        fname = os.path.join(ec['save_path'], f'histogram_data_{model_str}.nc')
+        hds.to_netcdf(fname)
+        print(f'saved {fname}')
 
-    # if m_idx == 0:
-    #     # idx_arr = (np.random.rand(example_count)*in_data.shape[0]).astype(int)  # get random input
-    #     r_act = out_label[:,1][idx_arr]
-    #     n_act = out_label[:,0][idx_arr]
-        
-    # sim_idx_lst = []
-    # r_sim_hist_lst = []
-    # n_sim_hist_lst = []
-    # sim_hist_in_data_lst = []
-    # for sidx in range(idx_arr.size):
-    #     idx = idx_arr[sidx]
-    #     sim_idx = np.where(np.prod(np.abs(hist_in_data - in_data[idx,:].reshape(1,-1)) < hist_width,axis=1))
-    #     sim_idx_lst.append(sim_idx)
 
-    #     sim_hist_in_data_lst.append(hist_in_data[sim_idx])
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Evaluate PolyPDF models and their calibration vs observation noise')
+    parser.add_argument('-c', dest='config', default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                   'eval_config', 'evaluate_model.yml'))
+    args = parser.parse_args()
+    with open(args.config) as f:
+        ec = yaml.safe_load(f)
 
-    #     r_sim_hist = hist_out_label[:,1][sim_idx]
-    #     n_sim_hist = hist_out_label[:,0][sim_idx]
+    is_cuda = torch.cuda.is_available()
+    device = torch.device(torch.cuda.current_device()) if is_cuda else torch.device('cpu')
+    if is_cuda:
+        torch.backends.cudnn.benchmark = True
+    print(f'Preparing to use device {device}')
 
-    #     r_sim_hist_lst.append(r_sim_hist)
-    #     n_sim_hist_lst.append(n_sim_hist)
-
-    # r_sim_hist_lst_lst.append(r_sim_hist_lst)
-    # n_sim_hist_lst_lst.append(n_sim_hist_lst)
-    # sim_hist_in_data_lst_lst.append(sim_hist_in_data_lst)
-
-    # # pdf_ax = np.exp(y_scaler.unscale(np.stack([x_plt,x_plt],axis=1)))
-    # # hist_ax = np.exp(y_scaler.unscale(np.stack([h_part[1],h_part[2]],axis=1)))
-    # # act_ax = np.exp(y_scaler.unscale(np.stack([np.array([n_act]),np.array([r_act])],axis=1))).squeeze()
-
-    # # pdf_ax_lst.append(pdf_ax)
-    # # hist_ax_lst.append(hist_ax)
-    # # act_ax_lst.append(act_ax)
-        
-
-    # f_pdf_lst = []
-    # f_pdf_ens_lst = []
-    # with torch.no_grad():
-    #     for sidx, sim_idx in enumerate(sim_idx_lst):
-    #         idx = idx_arr[sidx]
-    #         f_pdf_tnsr = model_reload.output_pdf(torch.tensor(in_data[idx:(idx+1),:],dtype=dtype,device=device))
-    #         f_pdf = f_pdf_tnsr.detach().cpu().numpy()
-    #         x_plt = model_reload.x_int.detach().cpu().numpy()
-            
-    #         ensemble_size = 100
-    #         ensemble_width = hist_width # (observation uncertainty)
-    #         loop_length = 4
-    #         f_pdf_ens = np.zeros((f_pdf.shape[1],f_pdf.shape[2]))
-    #         for ens_group_idx in range(loop_length):
-    #             f_pdf_ens_tnsr = model_reload.output_pdf(torch.tensor(in_data[idx:(idx+1),:]+(np.random.rand(ensemble_size,in_data.shape[1])*2-1)*ensemble_width,dtype=dtype,device=device))
-    #             f_pdf_ens += np.sum(f_pdf_ens_tnsr.detach().cpu().numpy(),axis=0)
-    #             # print(ens_group_idx)
-            
-    #         f_pdf_ens = f_pdf_ens/(loop_length*ensemble_size)
-
-    #         f_pdf_lst.append(f_pdf)
-    #         f_pdf_ens_lst.append(f_pdf_ens)
-
-    # f_pdf_arr_lst.append(np.concatenate(f_pdf_lst,axis=0))
-    # f_pdf_ens_arr_lst.append(np.stack(f_pdf_ens_lst,axis=0))
-
-    
-        
-
-    ### perform aggregate analysis ###
-
-    # batch_size = 256
-    # ensemble_size = 25
-    # ensemble_width = 0.10 # (observation uncertainty in fraction.  e.g. 0.05 is 5% error)
-    batch_count = in_data.shape[0]//batch_size # hardcoded for testing
-    
-    r_centroid_lst = []
-    n_centroid_lst = []
-    r2_centroid_lst = []
-    n2_centroid_lst = []
-    r_centroid_ens_lst = []
-    n_centroid_ens_lst = []
-    r_act_lst = []
-    n_act_lst = []
-    p_model_lst = []
-    r_interval_lst = []
-    n_interval_lst = []
-
-    r_ens_interval_lst = []
-    n_ens_interval_lst = []
-
-    r_ens_centroid_lst = []
-    n_ens_centroid_lst = []
-    r2_ens_centroid_lst = []
-    n2_ens_centroid_lst = []
-    
-    with torch.no_grad():
-        for batch in tqdm.tqdm(range(batch_count),miniters=100):
-            input_batch = torch.tensor(in_data[batch*batch_size:((batch+1)*batch_size),:], dtype=dtype, device=device)
-            
-            f_pdf_tnsr = model_reload.output_pdf(input_batch)
-            # f_pdf = f_pdf_tnsr.detach().cpu().numpy()
-            # x_plt = model_reload.x_int.detach().cpu().numpy()
-            # dx2 = (model_reload.dx_int**2).detach().cpu().numpy()
-            cdf_r = torch.cumsum(torch.sum(f_pdf_tnsr,dim=1),dim=1)*model_reload.dx_int**2
-            cdf_n = torch.cumsum(torch.sum(f_pdf_tnsr,dim=2),dim=1)*model_reload.dx_int**2
-            r_interval_lst.append(batched_interpolation_with_batched_x(model_reload.x_int,cdf_r,intrp_tnsr).detach().cpu().numpy())
-            n_interval_lst.append(batched_interpolation_with_batched_x(model_reload.x_int,cdf_n,intrp_tnsr,).detach().cpu().numpy())
-            # print(r_interval_lst[-1].shape)
-        
-            r_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,1,-1)*f_pdf_tnsr*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-            n_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,-1,1)*f_pdf_tnsr*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-            r2_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,1,-1)**2*f_pdf_tnsr*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-            n2_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,-1,1)**2*f_pdf_tnsr*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-        
-            r_act_lst.append(out_label[batch*batch_size:((batch+1)*batch_size),1])
-            n_act_lst.append(out_label[batch*batch_size:((batch+1)*batch_size),0])
-        
-            fit_coef = model_reload.net(input_batch)
-            p_model = model_reload.fpdf(fit_coef, input_batch)
-            p_model_lst.append(p_model.detach().cpu().numpy())
-
-            # for ensemble analysis (which will slow things down
-            # ensemble_size = 100
-            # ensemble_width = 0.05 # (observation uncertainty in fraction.  e.g. 0.05 is 5% error)
-            hist_width_arr = torch.tensor(np.log(1+ensemble_width)/x_scaler.gain,dtype=dtype,device=device)
-            # loop_length = 4
-            # f_pdf_ens = np.zeros((f_pdf_tnsr.shape[1],f_pdf_tnsr.shape[2]))
-            f_pdf_ens = torch.zeros(f_pdf_tnsr.shape,dtype=dtype,device=device)
-            for ens_group_idx in range(ensemble_size):
-                f_pdf_ens_tnsr = model_reload.output_pdf(input_batch+torch.randn(batch_size,input_batch.shape[1],device=device)*hist_width_arr)
-                f_pdf_ens += f_pdf_ens_tnsr
-                # f_pdf_ens += f_pdf_ens_tnsr.detach().cpu().numpy()
-            # for ens_group_idx in range(loop_length):
-                # f_pdf_ens_tnsr = model_reload.output_pdf(torch.tensor(in_data[idx:(idx+1),:]+np.random.randn(ensemble_size,in_data.shape[1])*ensemble_width,dtype=dtype,device=device))
-                # f_pdf_ens += np.sum(f_pdf_ens_tnsr.detach().cpu().numpy(),axis=0)
-                # print(ens_group_idx)
-            
-            # f_pdf_ens = f_pdf_ens/(loop_length*ensemble_size)
-            f_pdf_ens = f_pdf_ens/ensemble_size
-
-            cdf_ens_r = torch.cumsum(torch.sum(f_pdf_ens,dim=1),dim=1)*model_reload.dx_int**2
-            cdf_ens_n = torch.cumsum(torch.sum(f_pdf_ens,dim=2),dim=1)*model_reload.dx_int**2
-            r_ens_interval_lst.append(batched_interpolation_with_batched_x(model_reload.x_int,cdf_ens_r,intrp_tnsr).detach().cpu().numpy())
-            n_ens_interval_lst.append(batched_interpolation_with_batched_x(model_reload.x_int,cdf_ens_n,intrp_tnsr,).detach().cpu().numpy())
-        
-            r_ens_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,1,-1)*f_pdf_ens*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-            n_ens_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,-1,1)*f_pdf_ens*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-            r2_ens_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,1,-1)**2*f_pdf_ens*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-            n2_ens_centroid_lst.append(torch.sum(model_reload.x_int.detach().reshape(1,-1,1)**2*f_pdf_ens*model_reload.dx_int**2,dim=(1,2)).detach().cpu().numpy())
-    
-    
-        r_centroid_arr_lst.append(np.concatenate(r_centroid_lst))
-        n_centroid_arr_lst.append(np.concatenate(n_centroid_lst))
-        r2_centroid_arr_lst.append(np.concatenate(r2_centroid_lst))
-        n2_centroid_arr_lst.append(np.concatenate(n2_centroid_lst))
-        r_act_arr_lst.append(np.concatenate(r_act_lst))
-        n_act_arr_lst.append(np.concatenate(n_act_lst))
-        p_model_arr_lst.append(np.concatenate(p_model_lst))
-        r_interval_arr_lst.append(np.concatenate(r_interval_lst,axis=0))
-        n_interval_arr_lst.append(np.concatenate(n_interval_lst,axis=0))
-
-        r_ens_centroid_arr_lst.append(np.concatenate(r_ens_centroid_lst))
-        n_ens_centroid_arr_lst.append(np.concatenate(n_ens_centroid_lst))
-        r2_ens_centroid_arr_lst.append(np.concatenate(r2_ens_centroid_lst))
-        n2_ens_centroid_arr_lst.append(np.concatenate(n2_ens_centroid_lst))
-        r_ens_interval_arr_lst.append(np.concatenate(r_ens_interval_lst,axis=0))
-        n_ens_interval_arr_lst.append(np.concatenate(n_ens_interval_lst,axis=0))
-
-    save_output_file_name = "full_aggregate_analysis_"+model_str+f"_{int(100*ensemble_width)}error.nc"
-    save_aggr_ds = xr.Dataset({},attrs=nc_attrs)
-    save_aggr_ds.attrs['ensemble_width'] = ensemble_width
-    save_aggr_ds.attrs['ensemble_size'] = ensemble_size
-    save_aggr_ds.attrs['model'] = model_str
-    save_aggr_ds.attrs['sample_interval']= sample_interval
-    save_aggr_ds.attrs['file_creation_date'] = current_time_str
-    save_aggr_ds.attrs['inputs'] = ', '.join(input_str_lst)
-    save_aggr_ds.attrs['ouputs'] = ', '.join(output_str_lst)
-
-    save_aggr_ds['r_centroid'] = xr.DataArray(r_centroid_arr_lst[-1],dims=('data_index',),
-                                              attrs={'description':'centroid of effective radius of PDF'})
-    save_aggr_ds['n_centroid'] = xr.DataArray(n_centroid_arr_lst[-1],dims=('data_index',),
-                                              attrs={'description':'centroid of number density'})
-    
-    save_aggr_ds['r_act'] = xr.DataArray(r_act_arr_lst[-1],dims=('data_index',),
-                                              attrs={'description':'actual radius of aerosol'})
-    # ValueError: cannot reindex or align along dimension 'data_index' because of conflicting dimension sizes: {3283200, 256}
-    save_aggr_ds['n_act'] = xr.DataArray(n_act_arr_lst[-1],dims=('data_index',),
-                                              attrs={'description':'ensemble actual number density of aerosol'})
-    
-    save_aggr_ds['r_ens_centroid'] = xr.DataArray(r_ens_centroid_arr_lst[-1],dims=('data_index',),
-                                              attrs={'description':'centroid of effective radius of PDF',
-                                                     'ensemble_width': ensemble_width})
-    save_aggr_ds['n_ens_centroid'] = xr.DataArray(n_ens_centroid_arr_lst[-1],dims=('data_index',),
-                                              attrs={'description':'ensemble centroid of number density',
-                                                     'ensemble_width': ensemble_width})
-    save_aggr_ds['ens_std_width'] = xr.DataArray(hist_width_arr.cpu().numpy().squeeze(),dims=('inputs',),
-                                                 attrs={'description':'standard deviation of random number added to inputs'})
-    save_aggr_ds['percentiles'] = xr.DataArray(percentile_lst,dims=('percentiles',),
-                                               attrs={'description':'percentiles used to evaluate intervals'})
-    save_aggr_ds['r_interval'] = xr.DataArray(r_interval_arr_lst[-1],dims=('data_index','percentiles'),
-                                              coords={'percentiles':save_aggr_ds['percentiles']},
-                                              attrs={'descrption':'intervals where distribution of radius crosses the percentile threshold'})   
-    save_aggr_ds['r_ens_interval'] = xr.DataArray(r_ens_interval_arr_lst[-1],dims=('data_index','percentiles'),
-                                              coords={'percentiles':save_aggr_ds['percentiles']},
-                                              attrs={'descrption':'intervals where ensemble distribution of radius crosses the percentile threshold'})
-    
-    save_aggr_ds['n_interval'] = xr.DataArray(n_interval_arr_lst[-1],dims=('data_index','percentiles'),
-                                              coords={'percentiles':save_aggr_ds['percentiles']},
-                                              attrs={'descrption':'intervals where distribution of number density crosses the percentile threshold'})   
-    save_aggr_ds['n_ens_interval'] = xr.DataArray(n_ens_interval_arr_lst[-1],dims=('data_index','percentiles'),
-                                              coords={'percentiles':save_aggr_ds['percentiles']},
-                                              attrs={'descrption':'intervals where ensemble distribution of number density crosses the percentile threshold'})
-
-    save_aggr_ds['hist_in_data'] = xr.DataArray(hist_in_data,dims=('total_data_points','input_vars',),
-                                                attrs={'description':'all NN input variables across train, validation and test datasets'})
-    save_aggr_ds['hist_out_label'] = xr.DataArray(hist_out_label,dims=('total_data_points','output_vars',),
-                                                attrs={'description':'all NN output labels across train, validation and test datasets'})
-    
-    save_file_full = os.path.join(save_path,save_output_file_name)
-    save_aggr_ds.to_netcdf(save_file_full)
-    print("Saving analysis result for model {model_str} to:")
-    print(save_file_full)
-    # save_aggr_ds['pdf_probability'] = xr.DataArray(p_model_lst[-1],dims=('data_index',),
-    #                                                )
-
+    for model_str in ec['models']:
+        evaluate_model(model_str, ec, device)

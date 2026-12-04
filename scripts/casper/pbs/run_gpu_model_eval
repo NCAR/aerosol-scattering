@@ -26,4 +26,4 @@ echo $HOSTNAME
 cd $HOME/Python/aerosol-scattering/scripts/casper/
 
 ### Run the executable
-python -u evaluate_model.py
+python -u evaluate_model.py -c eval_config/evaluate_model.yml
