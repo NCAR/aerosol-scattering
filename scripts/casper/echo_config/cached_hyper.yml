@@ -13,7 +13,7 @@ pbs:
         ]
   batch:
     N: "echo-polynn"
-    l: ["select=1:ncpus=8:ngpus=1:mem=128GB:gpu_type=v100", "walltime=12:00:00"]
+    l: ["select=1:ncpus=8:ngpus=1:mem=128GB:gpu_type=v100", "walltime=06:00:00"]
     A: "NEOL0007" # HOLODEC allocation "NAIML0011"# "NEOL0007"
     q: "casper"
     o: "out"
