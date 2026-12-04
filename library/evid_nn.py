@@ -93,6 +93,20 @@ class EvidDataset(Dataset):
         return in_data, label_data
 
 
+def batch_loader(dataset, batch_size, shuffle=False):
+    """
+    DataLoader that fetches each batch with a single tensor index
+    (dataset[list_of_indices]) instead of indexing every sample
+    individually and collating.  Much faster for in-memory (GPU) tensor
+    datasets such as EvidDataset.  Iterates the same way as
+    DataLoader(dataset, batch_size=batch_size, shuffle=shuffle).
+    """
+    from torch.utils.data import DataLoader, BatchSampler, RandomSampler, SequentialSampler
+    base_sampler = RandomSampler(dataset) if shuffle else SequentialSampler(dataset)
+    return DataLoader(dataset, batch_size=None,
+                      sampler=BatchSampler(base_sampler, batch_size=batch_size, drop_last=False))
+
+
 class Evid_dense_net(nn.Module):
     def __init__(self,
                  input_channels=1,
@@ -194,6 +208,39 @@ class Evid_dense_net(nn.Module):
         return self.forward_fnc(input_data)
     
 
+class _LogPartition(torch.autograd.Function):
+    """
+    log( sum_{a,b} exp(P[a,b]) ) for P = A1 @ C @ A2.T, per batch element.
+
+    The (B x n x n) grid is never stored for the backward pass.  Forward and
+    backward loop over the batch in chunks and recompute the grid, so peak
+    memory is ~chunk*n*n regardless of batch size.
+
+    d/dC logsumexp(P) = A1.T @ softmax(P) @ A2
+    """
+    @staticmethod
+    def forward(ctx, fit_coef, A1, A2, k1, k2, chunk):
+        coef_mat = fit_coef.reshape(-1, k1, k2)
+        out = torch.empty(coef_mat.shape[0], dtype=fit_coef.dtype, device=fit_coef.device)
+        for s in range(0, coef_mat.shape[0], chunk):
+            grid = A1 @ coef_mat[s:s+chunk] @ A2.T
+            out[s:s+chunk] = torch.logsumexp(grid.flatten(1), dim=1)
+        ctx.save_for_backward(fit_coef, A1, A2)
+        ctx.k1, ctx.k2, ctx.chunk = k1, k2, chunk
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        fit_coef, A1, A2 = ctx.saved_tensors
+        coef_mat = fit_coef.reshape(-1, ctx.k1, ctx.k2)
+        grad = torch.empty_like(coef_mat)
+        for s in range(0, coef_mat.shape[0], ctx.chunk):
+            grid = A1 @ coef_mat[s:s+ctx.chunk] @ A2.T
+            w = torch.softmax(grid.flatten(1), dim=1).view_as(grid)
+            grad[s:s+ctx.chunk] = (A1.T @ w @ A2) * grad_out[s:s+ctx.chunk].reshape(-1, 1, 1)
+        return grad.reshape(fit_coef.shape), None, None, None, None, None
+
+
 class PolyPDF_dense_net(nn.Module):
     def __init__(self,
                  input_channels=1,
@@ -205,13 +252,14 @@ class PolyPDF_dense_net(nn.Module):
                  device=None,
                  dtype=None,
                  int_count=1000,
+                 int_chunk_elements=2**26,
                  ):
         """
         input_channels: int
             number of input channels
         layer_lst: List[int]
             list of the number of dense nodes at each layer
-            this effectively sets the number of layers as 
+            this effectively sets the number of layers as
             1 + len(layer_lst) where the additional layer is the
             output layer
         output_channels: int
@@ -228,6 +276,10 @@ class PolyPDF_dense_net(nn.Module):
             data type used in the model
         int_count: int
             number of points to use in integral calculation
+        int_chunk_elements: int
+            max number of integration grid values (batch x int_count^2)
+            evaluated at once for the normalizing integral.  Bounds memory
+            use; default 2**26 (0.5 GB in float64).
 
         """
 
@@ -277,11 +329,22 @@ class PolyPDF_dense_net(nn.Module):
 
         self.x_int = torch.linspace(0,1,self.int_count,dtype=dtype,device=device) # integration axis in 1 dimension
         self.dx_int = torch.mean(torch.diff(self.x_int))
-        self.x_mesh_int1, self.x_mesh_int2 = torch.meshgrid(self.x_int,self.x_int,indexing='ij')
-        self.x_mesh_int = torch.stack([self.x_mesh_int1.flatten(), self.x_mesh_int2.flatten()],axis=1)
-        self.x_mesh_ch_poly = self.ch_poly_vector(self.x_mesh_int)
+        # The 2D integration grid is a tensor product of x_int with itself, and the
+        # basis is separable, so the polynomial on the grid is evaluated as
+        #     P_grid = A1 @ C @ A2.T
+        # with A1 (int_count x order1+1), A2 (int_count x order2+1) and C the
+        # coefficients reshaped to (order1+1 x order2+1).  This avoids storing the
+        # full (int_count^2 x (order1+1)(order2+1)) mesh basis matrix.
+        self.A1_int = (self.x_int.reshape(-1,1)**self.pow1) @ self.chmat1
+        self.A2_int = (self.x_int.reshape(-1,1)**self.pow2) @ self.chmat2
+        self.log_dA_int = 2*torch.log(self.dx_int)
 
-        self.out_layer_lst = layer_lst + [self.x_mesh_ch_poly.shape[1]]
+        # max number of grid elements (batch x int_count^2) held in memory at once
+        # when computing the normalizing integral.  Bounds GPU memory independent
+        # of batch size.
+        self.int_chunk_elements = int_chunk_elements
+
+        self.out_layer_lst = layer_lst + [(self.order1+1)*(self.order2+1)]
 
         
         # setup dense net
@@ -326,36 +389,47 @@ class PolyPDF_dense_net(nn.Module):
         return xc
     
     def fpdf(self,fit_coef,x):
-        fpdf0 = torch.exp(self.fpoly(fit_coef,x))
-        fpdf_int = self.fpdf_integral(fit_coef)
-        return fpdf0/fpdf_int
-    
+        return torch.exp(self.fpoly(fit_coef,x) - self.log_fpdf_integral(fit_coef))
+
     def fpdf_nll(self,fit_coef,x):
-        return torch.log(self.fpdf_integral(fit_coef)) - self.fpoly(fit_coef,x)
-    
+        return self.log_fpdf_integral(fit_coef) - self.fpoly(fit_coef,x)
+
+    def poly_grid(self,fit_coef):
+        """
+        evaluate the polynomial on the 2D integration grid
+        fit_coef is (B x N) with N = (order1+1)*(order2+1)
+        returns (B x int_count x int_count) where the second
+        dimension corresponds to output 1 and the third to output 2
+        """
+        coef_mat = fit_coef.reshape(-1,self.order1+1,self.order2+1)
+        return self.A1_int @ coef_mat @ self.A2_int.T
+
     def output_pdf(self,input_data):
         fit_coef = self.net(input_data)
-        f_pdf_0 = torch.exp(fit_coef @ self.x_mesh_ch_poly.T)
-        f_pdf_tnsr = f_pdf_0.reshape(fit_coef.shape[0],self.x_int.shape[0],self.x_int.shape[0])
-        f_pdf_int = self.fpdf_integral(fit_coef).reshape(-1,1,1)
-        return f_pdf_tnsr/f_pdf_int
+        log_int = self.log_fpdf_integral(fit_coef).reshape(-1,1,1)
+        return torch.exp(self.poly_grid(fit_coef) - log_int)
+
+    def log_fpdf_integral(self,fit_coef):
+        """
+        log of the numerically estimated integral of the
+        exp-polynomial fitting function (Riemann sum on the
+        int_count x int_count grid), computed with logsumexp
+        in memory-bounded chunks.
+        fit_coef is (B x N)
+        returns (B,)
+        """
+        chunk = max(1, self.int_chunk_elements // (self.int_count*self.int_count))
+        return _LogPartition.apply(fit_coef, self.A1_int, self.A2_int,
+                                   self.order1+1, self.order2+1, chunk) + self.log_dA_int
 
     def fpdf_integral(self,fit_coef):
         """
         numerically estimate the integral of the
         exp-polynomial fitting function
-        for batch dimension B, polynomial dimension N (includes cross terms) and mesh dimension M
+        for batch dimension B, polynomial dimension N (includes cross terms)
         fit_coef is (B x N)
-        x_mesh_int is (N x M)
         """
-        
-        y_integral = torch.sum(torch.exp(fit_coef @ self.x_mesh_ch_poly.T),dim=1)*self.dx_int*self.dx_int
-
-        # TODO check if trapazoidal integration works better
-        # y_int_1 = torch.trapz(torch.exp(fit_coef @ self.x_mesh_ch_poly.T).reshape(-1,self.int_count,self.int_count),x=self.x_int,dim=1)
-        # y_integral = torch.trapz(y_int_1,x=self.x_int,dim=2)
-
-        return y_integral
+        return torch.exp(self.log_fpdf_integral(fit_coef))
     
     def forward_coef(self,input_data):
         """
@@ -365,20 +439,32 @@ class PolyPDF_dense_net(nn.Module):
 
         return fit_coef
     
-    def forward(self,input_data,y):
+    def forward(self,input_data,y,reduction='sum'):
         """
         use this to calculate the loss
         by calculating the polynomial
         for explicit values of y.
         It is assumed that the y values
         correspond with the input_data
+
+        reduction: str
+            'sum' (default, legacy behavior): sum of NLL over the batch
+            'mean': mean NLL per sample (independent of batch size)
+            'none': per-sample NLL tensor of shape (B,)
         """
         fit_coef = self.net(input_data)
 
         # loss = -torch.log(self.fpdf(fit_coef,y))
         loss = self.fpdf_nll(fit_coef,y)
 
-        return torch.sum(loss)
+        if reduction == 'sum':
+            return torch.sum(loss)
+        elif reduction == 'mean':
+            return torch.mean(loss)
+        elif reduction == 'none':
+            return loss
+        else:
+            raise ValueError(f"unknown reduction '{reduction}'")
     
 
 def save_poly_nn_model(model,path=None,

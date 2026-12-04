@@ -24,6 +24,20 @@ data:
       # real_index_lst: [1.5, 1.5,]
       # imag_index_lst: [0.02, 0.02,]
 
+  # Validation noise: a single fixed realization (seeded) is added to the validation
+  # inputs once, so valid_loss is comparable across hyperparameter trials.
+  # Per-variable noise level is `valid_noise_frac` under each wavelength_inputs entry
+  # (same format as train_noise_frac); it defaults to train_noise_frac when omitted.
+  valid_noise_seed: 2026
+  # Fixed random subset of the validation set (omit to use all).  The flattened
+  # index-of-refraction validation set is ~8.5M samples, too slow for a full pass every epoch.
+  valid_max_samples: 250000
+
+  # Fraction of the [0,1] PDF domain left as margin on each side of the training label
+  # range (labels scaled to [label_margin, 1-label_margin]).  Keeps validation/test/real
+  # labels slightly outside the training range inside the PDF domain.  Default 0 if omitted.
+  label_margin: 0.05
+
   input_cols: []
   output_cols: ['number_concentration', 'effective_r']
   train_fraction: 0.7

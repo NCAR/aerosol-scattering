@@ -41,8 +41,8 @@ optuna:
       type: "loguniform"
       settings:
         name: "threshold"
-        low: 1.0e-05
-        high: 1.0e-02
+        low: 1.0e-06  # per-sample NLL (was 1e-5..1e-2 for batch-summed loss)
+        high: 1.0e-03
     data:batch_size:
       type: "int" 
       settings:

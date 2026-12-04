@@ -154,7 +154,10 @@ def trainer(rank, conf, trial=False):
     train_input_arr, train_label_arr, input_str_lst, output_str_lst, input_frac_uncertainty = data.build_training_array(ds,conf)
 
     x_scaler = evid_nn.rescale(0,1,axes=(0,))
-    y_scaler = evid_nn.rescale(0,1,axes=(0,))
+    # map the training label range to [margin, 1-margin] of the PDF domain so
+    # labels slightly outside the training range stay inside the domain
+    label_margin = conf['data'].get('label_margin', 0.0)
+    y_scaler = evid_nn.rescale(label_margin,1-label_margin,axes=(0,))
 
     x_scaler.set_scale(np.log(train_input_arr.values))
     y_scaler.set_scale(np.log(train_label_arr.values))
@@ -225,6 +228,10 @@ def trainer(rank, conf, trial=False):
         y_train = y_scaler.scale(np.log(train_label_arr.values[:train_idx,:]))
         y_valid = y_scaler.scale(np.log(train_label_arr.values[train_idx:valid_idx,:]))
 
+    # Fixed (seeded) validation noise and optional fixed subset so the validation
+    # loss is identical in definition across hyperparameter trials
+    x_valid, y_valid = data.fixed_noise_validation_set(x_valid, y_valid, conf, x_scaler.gain)
+
     # x_scaler = evid_nn.rescale(0,1,axes=(0,))
     # y_scaler = evid_nn.rescale(0,1,axes=(0,))
 
@@ -259,8 +266,9 @@ def trainer(rank, conf, trial=False):
     #                             dtype=dtype,device=device,
     #                             **cond_args)
     
-    train_dataloader = DataLoader(train_dataset, batch_size=train_batch_size, shuffle=True)
-    valid_dataloader = DataLoader(valid_dataset, batch_size=valid_batch_size, shuffle=True)
+    train_dataloader = evid_nn.batch_loader(train_dataset, train_batch_size, shuffle=True)
+    # fixed order: validation is always a full pass over the same (noisy) samples
+    valid_dataloader = evid_nn.batch_loader(valid_dataset, valid_batch_size, shuffle=False)
     # test_dataloader = DataLoader(test_dataset, batch_size=test_batch_size, shuffle=False)
 
     # build the model

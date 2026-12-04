@@ -93,11 +93,8 @@ class Trainer:
                 with autocast(enabled=amp):
                     # (x,label_data) in enumerate(valid_loader):
                     # (x,label_data) = next(iter(valid_dataloader))
-                    y_pred = self.model(x+x_noise,label_data)
-
-                
-
-                    loss = y_pred.mean()
+                    # per-sample mean NLL so the loss scale does not depend on batch size
+                    loss = self.model(x+x_noise,label_data,reduction='mean')
                     # y_pred = self.model(x)
                     # y_pred_mask = y_pred[:, 0]
                     # y_pred_depth = y_pred[:, 1]
@@ -186,50 +183,39 @@ class Trainer:
 
         self.model.eval()
 
-        input_noise_tnsr = conf['data']['training_input_noise']
-
-        valid_batches_per_epoch = conf['trainer']['valid_batches_per_epoch']
+        # Validation inputs already carry a fixed, seeded noise realization
+        # (see data.fixed_noise_validation_set), so no noise is drawn here.
+        # Validation is always a full pass over the validation loader so the
+        # samples evaluated do not depend on batch size.  Control the size of
+        # the validation set with conf['data']['valid_max_samples'].
         # distributed = True if conf["trainer"]["mode"] in ["fsdp", "ddp"] else False
         distributed = False
 
         results_dict = defaultdict(list)
 
-        # set up a custom tqdm
-        valid_batches_per_epoch = (
-            valid_batches_per_epoch if 0 < valid_batches_per_epoch < len(valid_loader) else len(valid_loader)
-        )
-
         batch_group_generator = tqdm.tqdm(
-            range(valid_batches_per_epoch), total=valid_batches_per_epoch, leave=True
+            range(len(valid_loader)), total=len(valid_loader), leave=True
         )
 
+        nll_total = 0.0
+        sample_count = 0
         with torch.no_grad():
             for k, (x,label_data) in enumerate(valid_loader):
-                # (x,label_data) = next(iter(valid_dataloader))
-                x_noise = torch.randn(x.shape, device = x.device, dtype = x.dtype)*input_noise_tnsr
-                y_pred = self.model(x+x_noise,label_data)
-
-                
-
-                loss = y_pred.mean()
-
-                for key, _loss in zip(["loss",], [loss,]):
-                    batch_loss = torch.Tensor([_loss.mean().item()]).cuda(self.device)
-                    if distributed:
-                        torch.distributed.barrier()
-                    results_dict[f"valid_{key}"].append(batch_loss[0].item())
+                nll = self.model(x,label_data,reduction='none')
+                nll_total += nll.sum().item()
+                sample_count += nll.shape[0]
 
                 # agg the results
                 to_print = "Epoch (valid): {} loss: {:.6f}".format(
                     epoch,
-                    np.mean(results_dict["valid_loss"]),
+                    nll_total/sample_count,
                 )
 
                 batch_group_generator.update(1)
                 batch_group_generator.set_description(to_print)
 
-                if k >= valid_batches_per_epoch and k > 0:
-                    break
+        # exact per-sample mean NLL over the whole validation set
+        results_dict["valid_loss"].append(nll_total/sample_count)
 
         # Shutdown the progbar
         batch_group_generator.close()
