@@ -4,6 +4,7 @@ import os
 from collections import defaultdict
 
 import numpy as np
+import optuna
 import pandas as pd
 import torch
 import torch.distributed as dist
@@ -394,6 +395,8 @@ class Trainer:
 
             # Save the dataframe to disk
             if trial:
+                # echo-opt creates trial_results, but echo-run alone may not
+                os.makedirs(f"{save_loc}/trial_results", exist_ok=True)
                 df.to_csv(
                     f"{save_loc}/trial_results/training_log_{trial.number}.csv",
                     index=False,
@@ -401,10 +404,16 @@ class Trainer:
             else:
                 df.to_csv(f"{save_loc}/training_log.csv", index=False)
 
-            # Report result to the trial
+            # Report the validation loss to the Optuna trial so the study's pruner
+            # (optuna:pruner in the hyperparameter config) can stop unpromising
+            # trials early.  The validation loss is deterministic and per-sample,
+            # so it is comparable across trials at the same epoch.
             if trial:
-                trial.report
-                pass
+                trial.report(results_dict["valid_loss"][-1], step=epoch)
+                if trial.should_prune():
+                    logging.info(f"Trial {trial.number} pruned at epoch {epoch} "
+                                 f"(valid_loss {results_dict['valid_loss'][-1]:.6f})")
+                    raise optuna.TrialPruned()
 
             # Stop training if we have not improved after X epochs (stopping patience)
             best_epoch = [

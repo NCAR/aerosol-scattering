@@ -1,6 +1,7 @@
 log: True
-save_path: "/glade/derecho/scratch/mhayman/aerosol_poly_nn/beta3_alpha0_r_eff_all_index/"
-notes: "1064, 532 and 355 backscatter only with 0 percent error in the training process.  Estimating effective radius and number density.  Data has index of refraction ranging from [1.3-1.5]+i[0-0.6]"
+# must match save_loc in the model config (trial logs are written to <save_loc>/trial_results)
+save_path: "/glade/derecho/scratch/mhayman/aerosol_poly_nn/rev_beta3_alpha2_r_eff_all_index/"
+notes: "Paper revision run. Inputs: backscatter 1064, 532, 355 nm (5% training noise) and extinction 532, 355 nm (20% training noise). Estimating number concentration and effective radius. All refractive indices [1.30-1.60]+i[0-0.06] flattened into separate samples. Chebyshev basis with 200-node Gauss-Legendre normalization, label margin 0.05, fixed-noise per-sample validation loss."
 
 pbs:
   jobs: 12
@@ -30,6 +31,13 @@ optuna:
   sampler:
     type: "TPESampler"
     n_startup_trials: 80
+  # prune trials whose valid_loss is worse than the median of previous trials at the
+  # same epoch (reported every epoch from Trainer.fit), after 20 completed trials and
+  # only from epoch 5 on
+  pruner:
+    type: "MedianPruner"
+    n_startup_trials: 20
+    n_warmup_steps: 5
   parameters:
     trainer:learning_rate:
       type: "loguniform"

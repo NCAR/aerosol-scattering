@@ -370,6 +370,10 @@ class Objective(BaseObjective):
         try:
             return trainer(0, conf, trial=trial)
 
+        except optuna.TrialPruned:
+            # pruned by the study's pruner (reported from Trainer.fit)
+            raise
+
         except Exception as E:
             if "CUDA" in str(E):
                 logging.warning(
