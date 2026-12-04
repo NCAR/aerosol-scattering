@@ -208,37 +208,62 @@ class Evid_dense_net(nn.Module):
         return self.forward_fnc(input_data)
     
 
+def gauss_legendre_01(n, dtype=None, device=None):
+    """
+    Gauss-Legendre nodes and log-weights for integration over [0,1].
+    returns (x, log_w), each of shape (n,)
+    """
+    x, w = np.polynomial.legendre.leggauss(n)
+    return (torch.tensor((x+1)/2, dtype=dtype, device=device),
+            torch.tensor(np.log(w/2), dtype=dtype, device=device))
+
+
+def poly_model_kwargs(model_conf):
+    """
+    PolyPDF_dense_net keyword arguments for the PDF basis and normalization
+    read from a model config dict (conf['model']).  Missing keys give the
+    legacy behavior, so configs of models trained before these options
+    existed reproduce the original model.
+    """
+    return dict(basis=model_conf.get('basis', 'legacy'),
+                quadrature=model_conf.get('quadrature', 'riemann'),
+                quad_count=model_conf.get('quad_count', 200))
+
+
 class _LogPartition(torch.autograd.Function):
     """
-    log( sum_{a,b} exp(P[a,b]) ) for P = A1 @ C @ A2.T, per batch element.
+    log( sum_{a,b} w1[a] w2[b] exp(P[a,b]) ) for P = A1 @ C @ A2.T, per batch
+    element, i.e. a separable 2D quadrature of exp(P) with nodes encoded in
+    A1, A2 and log-weights logw1, logw2.
 
-    The (B x n x n) grid is never stored for the backward pass.  Forward and
+    The (B x n1 x n2) grid is never stored for the backward pass.  Forward and
     backward loop over the batch in chunks and recompute the grid, so peak
-    memory is ~chunk*n*n regardless of batch size.
+    memory is ~chunk*n1*n2 regardless of batch size.
 
-    d/dC logsumexp(P) = A1.T @ softmax(P) @ A2
+    d/dC = A1.T @ softmax(P + logw1 + logw2) @ A2
     """
     @staticmethod
-    def forward(ctx, fit_coef, A1, A2, k1, k2, chunk):
+    def forward(ctx, fit_coef, A1, A2, logw1, logw2, k1, k2, chunk):
         coef_mat = fit_coef.reshape(-1, k1, k2)
+        logw = logw1.reshape(-1, 1) + logw2.reshape(1, -1)
         out = torch.empty(coef_mat.shape[0], dtype=fit_coef.dtype, device=fit_coef.device)
         for s in range(0, coef_mat.shape[0], chunk):
-            grid = A1 @ coef_mat[s:s+chunk] @ A2.T
+            grid = A1 @ coef_mat[s:s+chunk] @ A2.T + logw
             out[s:s+chunk] = torch.logsumexp(grid.flatten(1), dim=1)
-        ctx.save_for_backward(fit_coef, A1, A2)
+        ctx.save_for_backward(fit_coef, A1, A2, logw)
         ctx.k1, ctx.k2, ctx.chunk = k1, k2, chunk
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        fit_coef, A1, A2 = ctx.saved_tensors
+        fit_coef, A1, A2, logw = ctx.saved_tensors
         coef_mat = fit_coef.reshape(-1, ctx.k1, ctx.k2)
         grad = torch.empty_like(coef_mat)
         for s in range(0, coef_mat.shape[0], ctx.chunk):
-            grid = A1 @ coef_mat[s:s+ctx.chunk] @ A2.T
+            grid = A1 @ coef_mat[s:s+ctx.chunk] @ A2.T + logw
             w = torch.softmax(grid.flatten(1), dim=1).view_as(grid)
             grad[s:s+ctx.chunk] = (A1.T @ w @ A2) * grad_out[s:s+ctx.chunk].reshape(-1, 1, 1)
-        return grad.reshape(fit_coef.shape), None, None, None, None, None
+        return grad.reshape(fit_coef.shape), None, None, None, None, None, None, None
 
 
 class PolyPDF_dense_net(nn.Module):
@@ -253,6 +278,9 @@ class PolyPDF_dense_net(nn.Module):
                  dtype=None,
                  int_count=1000,
                  int_chunk_elements=2**26,
+                 basis='legacy',
+                 quadrature='riemann',
+                 quad_count=200,
                  ):
         """
         input_channels: int
@@ -275,11 +303,24 @@ class PolyPDF_dense_net(nn.Module):
         dtype: torch.dtype
             data type used in the model
         int_count: int
-            number of points to use in integral calculation
+            number of points per axis of the uniform output grid (output_pdf).
+            With quadrature='riemann' it is also the integration grid.
         int_chunk_elements: int
-            max number of integration grid values (batch x int_count^2)
+            max number of integration grid values (batch x n^2)
             evaluated at once for the normalizing integral.  Bounds memory
             use; default 2**26 (0.5 GB in float64).
+        basis: str
+            'legacy' (default; models trained before this option existed):
+                Chebyshev polynomials of y on [0,1] evaluated via monomials.
+            'chebyshev': T_k(2y-1) on [-1,1] via the three-term recurrence
+                (better conditioned).
+        quadrature: str
+            'riemann' (default, legacy): normalize with a Riemann sum on the
+                int_count x int_count uniform grid.
+            'gauss_legendre': normalize with quad_count x quad_count
+                Gauss-Legendre nodes.
+        quad_count: int
+            Gauss-Legendre nodes per axis (used when quadrature='gauss_legendre').
 
         """
 
@@ -327,19 +368,40 @@ class PolyPDF_dense_net(nn.Module):
         self.chmat1 = p.chebyshev_poly(self.order1,device=device,dtype=dtype)
         self.chmat2 = p.chebyshev_poly(self.order2,device=device,dtype=dtype)
 
+        if basis not in ('legacy', 'chebyshev'):
+            raise ValueError(f"unknown basis '{basis}'")
+        if quadrature not in ('riemann', 'gauss_legendre'):
+            raise ValueError(f"unknown quadrature '{quadrature}'")
+        self.basis = basis
+        self.quadrature = quadrature
+        self.quad_count = quad_count
+
+        # Uniform output grid on [0,1] used by output_pdf (and downstream CDF /
+        # percentile analysis).  With quadrature='riemann' it is also the
+        # integration grid for the normalization.
         self.x_int = torch.linspace(0,1,self.int_count,dtype=dtype,device=device) # integration axis in 1 dimension
         self.dx_int = torch.mean(torch.diff(self.x_int))
-        # The 2D integration grid is a tensor product of x_int with itself, and the
-        # basis is separable, so the polynomial on the grid is evaluated as
+        # The 2D grid is a tensor product of 1D axes and the basis is separable,
+        # so the polynomial on a grid is evaluated as
         #     P_grid = A1 @ C @ A2.T
-        # with A1 (int_count x order1+1), A2 (int_count x order2+1) and C the
-        # coefficients reshaped to (order1+1 x order2+1).  This avoids storing the
-        # full (int_count^2 x (order1+1)(order2+1)) mesh basis matrix.
-        self.A1_int = (self.x_int.reshape(-1,1)**self.pow1) @ self.chmat1
-        self.A2_int = (self.x_int.reshape(-1,1)**self.pow2) @ self.chmat2
-        self.log_dA_int = 2*torch.log(self.dx_int)
+        # with A1 (n x order1+1), A2 (n x order2+1) and C the coefficients
+        # reshaped to (order1+1 x order2+1).  This avoids storing the full
+        # (n^2 x (order1+1)(order2+1)) mesh basis matrix.
+        self.A1_int = self.basis_1d(self.x_int, 1)
+        self.A2_int = self.basis_1d(self.x_int, 2)
 
-        # max number of grid elements (batch x int_count^2) held in memory at once
+        # nodes and log-weights for the normalizing integral over [0,1]^2
+        if quadrature == 'riemann':
+            # legacy: sum over the uniform grid times dx^2
+            self.A1_quad, self.A2_quad = self.A1_int, self.A2_int
+            self.logw_quad = torch.log(self.dx_int)*torch.ones(self.int_count,dtype=dtype,device=device)
+        else:
+            x_q, logw_q = gauss_legendre_01(quad_count, dtype=dtype, device=device)
+            self.A1_quad = self.basis_1d(x_q, 1)
+            self.A2_quad = self.basis_1d(x_q, 2)
+            self.logw_quad = logw_q
+
+        # max number of grid elements (batch x n^2) held in memory at once
         # when computing the normalizing integral.  Bounds GPU memory independent
         # of batch size.
         self.int_chunk_elements = int_chunk_elements
@@ -370,20 +432,35 @@ class PolyPDF_dense_net(nn.Module):
         
         return torch.sum(fit_coef*xc,dim=1)
     
+    def basis_1d(self,x,dim):
+        """
+        evaluate the 1D basis functions for output dimension dim (1 or 2)
+        at points x in [0,1].  Returns (len(x) x order+1).
+
+        basis='legacy': Chebyshev polynomials of x on [0,1], evaluated through
+            monomials ([1, x, ..., x^N] @ coefficient matrix).  Kept so models
+            trained with it evaluate identically.
+        basis='chebyshev': Chebyshev polynomials T_k(t) with t = 2x-1 on their
+            natural domain [-1,1], evaluated with the stable three-term recurrence.
+        """
+        order = self.order1 if dim == 1 else self.order2
+        x = x.reshape(-1)
+        if self.basis == 'legacy':
+            pw, chmat = (self.pow1, self.chmat1) if dim == 1 else (self.pow2, self.chmat2)
+            return (x.reshape(-1,1)**pw) @ chmat
+        t = 2*x - 1
+        T = [torch.ones_like(t), t]
+        for _ in range(2, order+1):
+            T.append(2*t*T[-1] - T[-2])
+        return torch.stack(T[:order+1], dim=1)
+
     def ch_poly_vector(self,x):
         """
         calculates the chebyshev polynomial vector
         for a set of x values
         """
-
-        x1 = x[:,0].reshape(-1,1)
-        x2 = x[:,1].reshape(-1,1)
-
-        x1p = x1**self.pow1
-        x2p = x2**self.pow2
-
-        x1c = x1p @ self.chmat1
-        x2c = x2p @ self.chmat2
+        x1c = self.basis_1d(x[:,0], 1)
+        x2c = self.basis_1d(x[:,1], 2)
 
         xc = torch.einsum('bi,bj->bij', x1c, x2c).view(x.shape[0], -1)
         return xc
@@ -412,15 +489,37 @@ class PolyPDF_dense_net(nn.Module):
     def log_fpdf_integral(self,fit_coef):
         """
         log of the numerically estimated integral of the
-        exp-polynomial fitting function (Riemann sum on the
-        int_count x int_count grid), computed with logsumexp
-        in memory-bounded chunks.
+        exp-polynomial fitting function over [0,1]^2, using the
+        model's quadrature (Riemann sum on the int_count grid or
+        Gauss-Legendre with quad_count nodes per axis), computed
+        with logsumexp in memory-bounded chunks.
         fit_coef is (B x N)
         returns (B,)
         """
-        chunk = max(1, self.int_chunk_elements // (self.int_count*self.int_count))
-        return _LogPartition.apply(fit_coef, self.A1_int, self.A2_int,
-                                   self.order1+1, self.order2+1, chunk) + self.log_dA_int
+        return self._log_integral(fit_coef, self.A1_quad, self.A2_quad, self.logw_quad, self.logw_quad)
+
+    def _log_integral(self, fit_coef, A1, A2, logw1, logw2):
+        chunk = max(1, self.int_chunk_elements // (A1.shape[0]*A2.shape[0]))
+        return _LogPartition.apply(fit_coef, A1, A2, logw1, logw2,
+                                   self.order1+1, self.order2+1, chunk)
+
+    def normalization_error(self, input_data, ref_count=2000):
+        """
+        check the accuracy of the normalizing integral used in training by
+        comparing log Z from the model's quadrature to a fine Gauss-Legendre
+        reference with ref_count nodes per axis.
+
+        A fixed quadrature can be exploited by very sharp PDFs (peaks between
+        nodes), so run this on representative inputs after training.
+
+        returns np.ndarray of |log Z_model - log Z_ref| for each input
+        (equal to the absolute error in NLL / log density).
+        """
+        with torch.no_grad():
+            fit_coef = self.net(input_data)
+            x_r, logw_r = gauss_legendre_01(ref_count, dtype=fit_coef.dtype, device=fit_coef.device)
+            ref = self._log_integral(fit_coef, self.basis_1d(x_r,1), self.basis_1d(x_r,2), logw_r, logw_r)
+            return (self.log_fpdf_integral(fit_coef) - ref).abs().cpu().numpy()
 
     def fpdf_integral(self,fit_coef):
         """
@@ -594,8 +693,10 @@ def load_poly_nn_model(time_str,name_str="",path=None,dtype=None,device=None):
                                 output_channels=save_dct['save_model']['output_channels'],
                                 polynomial_order=polynomial_order,
                                 dtype=dtype,device=device,
-                                int_count=save_dct['model']['int_count'])
+                                int_count=save_dct['model']['int_count'],
+                                **poly_model_kwargs(save_dct['model']))
     
-    model.load_state_dict(torch.load(os.path.join(path,save_model_file)))
+    # map_location lets GPU-trained models load on CPU-only machines
+    model.load_state_dict(torch.load(os.path.join(path,save_model_file),map_location=device))
     model.eval()
     return save_dct, model

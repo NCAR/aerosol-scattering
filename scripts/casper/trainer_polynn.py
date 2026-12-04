@@ -282,7 +282,8 @@ def trainer(rank, conf, trial=False):
                                     output_channels=y_train.shape[1],
                                     polynomial_order=polynomial_order,
                                     dtype=dtype,device=device,
-                                    int_count=conf['model']['int_count'])
+                                    int_count=conf['model']['int_count'],
+                                    **evid_nn.poly_model_kwargs(conf['model']))
 
     # learning_rate = conf['trainer']['learning_rate'] # 1e-4 trainer:learning_rate
     max_epochs = conf['trainer']['max_epochs'] # 1500

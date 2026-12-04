@@ -57,7 +57,14 @@ model:
   # layer_lst: [512, 1024, 1024, 512]
   polynomial_order_1: 40 # 21
   polynomial_order_2: 40 # 21
-  int_count: 1000
+  int_count: 1000  # uniform output grid for output_pdf (and the integration grid if quadrature: riemann)
+  # PDF basis: 'chebyshev' = T_k(2y-1) via recurrence; 'legacy' (default if omitted) = original
+  # monomial-evaluated Chebyshev on [0,1], needed to reproduce models trained before this option
+  basis: chebyshev
+  # normalizing integral: 'gauss_legendre' with quad_count nodes/axis, or 'riemann' (default if
+  # omitted) on the int_count grid
+  quadrature: gauss_legendre
+  quad_count: 200
 
 
 trainer:
