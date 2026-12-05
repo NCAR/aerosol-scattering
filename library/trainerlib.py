@@ -245,6 +245,7 @@ class Trainer:
         trial=False
     ):
         save_loc = conf['save_loc']
+        os.makedirs(save_loc, exist_ok=True)  # checkpoint.pt, best.pt and training_log.csv go here
         start_epoch = 0 # conf['trainer']['start_epoch']
         epochs = conf['trainer']['max_epochs']
 
