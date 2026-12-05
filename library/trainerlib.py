@@ -259,6 +259,12 @@ class Trainer:
                     continue
                 results_dict[key] = list(saved_results[key])
 
+        # best weights seen so far (non-trial runs); restored into the model after training
+        # so the returned/saved model corresponds to the best validation epoch, not the last
+        best_valid_loss = np.inf
+        best_model_state = None
+        best_model_epoch = None
+
         for epoch in range(start_epoch, epochs):
 
             ############
@@ -376,6 +382,16 @@ class Trainer:
             # if conf['trainer']['use_scheduler'] and conf['trainer']['scheduler']['scheduler_type'] == "plateau":
             scheduler.step(results_dict["valid_loss"][-1])
 
+            # Keep the best model (lowest validation loss) in memory and on disk.
+            # Validation does not change the weights, so the state checkpointed above
+            # is the state that produced this validation loss.
+            if not trial and results_dict["valid_loss"][-1] < best_valid_loss:
+                best_valid_loss = results_dict["valid_loss"][-1]
+                best_model_epoch = epoch
+                best_model_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                torch.save(state_dict, f"{save_loc}/best.pt")
+                logging.info(f"New best validation loss {best_valid_loss:.6f} at epoch {epoch}; saved {save_loc}/best.pt")
+
 #             # Save the best model so far
 #             if not trial:
 
@@ -432,6 +448,12 @@ class Trainer:
         ][0]
 
         result = {k: v[best_epoch] for k, v in results_dict.items()}
+
+        # restore the best weights so the model left in memory (and saved afterwards) is the best epoch
+        if best_model_state is not None:
+            self.model.load_state_dict(best_model_state)
+            logging.info(f"Restored model weights from best epoch {best_model_epoch} "
+                         f"(valid_loss {best_valid_loss:.6f}); last epoch was {epoch}")
 
         # keep the results history as a property of the class so they can be accessed outside of
         # the method

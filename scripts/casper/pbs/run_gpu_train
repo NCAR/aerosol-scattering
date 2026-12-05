@@ -1,0 +1,28 @@
+#!/bin/bash -l
+### Job Name
+#PBS -N train_polynn
+### Project code
+#PBS -A NEOL0007
+#PBS -l walltime=12:00:00
+#PBS -q casper
+### Merge output and error files
+#PBS -j oe
+### Select 1 node with a v100 GPU
+#PBS -l select=1:ncpus=8:ngpus=1:mem=128GB:gpu_type=v100
+
+# Train the final model from a best-hyperparameter config and save it to models/
+# Submit from the repo:  qsub scripts/casper/pbs/run_gpu_train
+
+MODEL_CONFIG=$HOME/Python/aerosol-scattering/config/echo/best_rev_beta3_alpha2_r_eff_all_index.yml
+
+export TMPDIR=/glade/derecho/scratch/$USER/tmp
+mkdir -p $TMPDIR
+
+date +%Y%m%dT%H%M%S
+module load conda
+conda activate holodec
+echo $HOSTNAME
+
+cd $HOME/Python/aerosol-scattering/scripts/casper/
+
+python -u train_final_model.py -c $MODEL_CONFIG
