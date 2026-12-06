@@ -13,7 +13,7 @@
 # Train the final model from a best-hyperparameter config and save it to models/
 # Submit from the repo:  qsub scripts/casper/pbs/run_gpu_train
 
-MODEL_CONFIG=$HOME/Python/aerosol-scattering/config/echo/best_rev_beta3_alpha2_r_eff_all_index.yml
+MODEL_CONFIG=${MODEL_CONFIG:-$HOME/Python/aerosol-scattering/config/echo/best_rev_beta3_alpha2_r_eff_all_index.yml}  # override: qsub -v MODEL_CONFIG=/path/to/best.yml
 
 export TMPDIR=/glade/derecho/scratch/$USER/tmp
 mkdir -p $TMPDIR
@@ -25,4 +25,5 @@ echo $HOSTNAME
 
 cd $HOME/Python/aerosol-scattering/scripts/casper/
 
+echo "MODEL_CONFIG=$MODEL_CONFIG"
 python -u train_final_model.py -c $MODEL_CONFIG
