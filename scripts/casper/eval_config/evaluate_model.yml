@@ -7,7 +7,8 @@ model_name_str: "hyper_best"
 models:
   # - "20260507T072534"     # 3 beta, 0 alpha, all refractive indices
   # - "20261205T071845"   # 3 beta + 2 alpha, paper revision (best HPO trial 135, Chebyshev/GL)
-  - "20261205T191602"     # 1 beta + 1 alpha (355 nm), paper revision (best HPO trial 34, Chebyshev/GL)
+  # - "20261205T191602"   # 1 beta + 1 alpha (355 nm), paper revision (best HPO trial 34, Chebyshev/GL)
+  - "20261206T074154"     # 6 beta + 2 alpha, paper revision (best HPO trial 242, Chebyshev/GL)
 
 # data used for the evaluation and calibration: 'test' or 'valid'
 eval_dataset: "test"
