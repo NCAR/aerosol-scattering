@@ -6,9 +6,9 @@ model_path: null          # directory with saved models (null: <repo>/models)
 model_name_str: "hyper_best"
 models:
   # - "20260507T072534"     # 3 beta, 0 alpha, all refractive indices
-  # - "20261205T071845"   # 3 beta + 2 alpha, paper revision (best HPO trial 135, Chebyshev/GL)
-  # - "20261205T191602"   # 1 beta + 1 alpha (355 nm), paper revision (best HPO trial 34, Chebyshev/GL)
-  # - "20261206T074154"   # 6 beta + 2 alpha, paper revision (best HPO trial 242, Chebyshev/GL)
+  - "20261205T071845"     # 3 beta + 2 alpha, paper revision (best HPO trial 135, Chebyshev/GL)
+  - "20261205T191602"     # 1 beta + 1 alpha (355 nm), paper revision (best HPO trial 34, Chebyshev/GL)
+  - "20261206T074154"     # 6 beta + 2 alpha, paper revision (best HPO trial 242, Chebyshev/GL)
   - "20261206T201646"     # 3 beta + 0 alpha, paper revision (best HPO trial 223, Chebyshev/GL)
 
 # data used for the evaluation and calibration: 'test' or 'valid'
@@ -23,7 +23,7 @@ batch_size: 256
 #   x_obs = x + k * sigma_train * eps
 # where sigma_train = log(1 + train_noise_frac) / x_gain from the model's config and
 # k is each noise multiplier.  The same eps draws are used for every k.
-noise_multipliers: [0.0, 0.5, 1.0, 1.5, 2.0]
+noise_multipliers: [0.0, 0.5, 1.0, 1.5, 2.0, 5.0, 10.0]
 noise_seed: 2027
 # optional per-input fractional noise used instead of the model's train_noise_frac
 # (list in input order, e.g. [0.05, 0.05, 0.05, 0.2, 0.2])

@@ -371,9 +371,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Evaluate PolyPDF models and their calibration vs observation noise')
     parser.add_argument('-c', dest='config', default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                    'eval_config', 'evaluate_model.yml'))
+    parser.add_argument('-m', '--models', nargs='+', default=None,
+                        help='model timestamps to evaluate (overrides models in the config), '
+                             'e.g. to run one model per job in parallel')
     args = parser.parse_args()
     with open(args.config) as f:
         ec = yaml.safe_load(f)
+    if args.models:
+        ec['models'] = args.models
 
     is_cuda = torch.cuda.is_available()
     device = torch.device(torch.cuda.current_device()) if is_cuda else torch.device('cpu')
