@@ -10,3 +10,8 @@
 20261206T201646:
   input_bins: 114
   output_bins: 58
+# zero-noise retrained models: same bins as the matching noise-trained model (the
+# histogram depends only on the data and the observation noise, not on the model)
+20261209T120618:  # 355 nm zero-noise (matches 20261205T191602)
+  input_bins: 147
+  output_bins: 79

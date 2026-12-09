@@ -105,8 +105,9 @@ def train(conf, device):
 def main():
     parser = ArgumentParser(description='Train and save the final PolyPDF model from a best-hyperparameter config')
     parser.add_argument('-c', dest='config', required=True, help='model config (e.g. config/echo/best_*.yml)')
-    parser.add_argument('--save-loc', default='/glade/derecho/scratch/mhayman/aerosol_poly_nn/training/',
-                        help='directory for checkpoints and training_log.csv (overrides save_loc in the config)')
+    parser.add_argument('--save-loc', default=None,
+                        help='directory for checkpoints and training_log.csv (default: save_loc in the config, '
+                             'so parallel jobs with different configs do not share checkpoint files)')
     parser.add_argument('--name', default='hyper_best', help='name prefix of the saved model files')
     parser.add_argument('--model-path', default=None, help='directory to save the model (default <repo>/models)')
     args = parser.parse_args()
@@ -115,7 +116,10 @@ def main():
 
     with open(args.config) as cf:
         conf = yaml.load(cf, Loader=yaml.FullLoader)
-    conf['save_loc'] = args.save_loc
+    if args.save_loc is not None:
+        conf['save_loc'] = args.save_loc
+    elif not conf.get('save_loc'):
+        conf['save_loc'] = '/glade/derecho/scratch/mhayman/aerosol_poly_nn/training/'
     os.makedirs(conf['save_loc'], exist_ok=True)
 
     device = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
