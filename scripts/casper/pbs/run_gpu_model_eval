@@ -26,4 +26,9 @@ echo $HOSTNAME
 cd $HOME/Python/aerosol-scattering/scripts/casper/
 
 ### Run the executable
-python -u evaluate_model.py -c eval_config/evaluate_model.yml
+# optional: qsub -v EVAL_MODELS="<timestamp> [<timestamp> ...]" to override the models in the config
+if [ -n "$EVAL_MODELS" ]; then
+    python -u evaluate_model.py -c eval_config/evaluate_model.yml --models $EVAL_MODELS
+else
+    python -u evaluate_model.py -c eval_config/evaluate_model.yml
+fi
