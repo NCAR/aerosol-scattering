@@ -165,6 +165,12 @@ model_opt_hist_dct["20261206T074154"] = model_opt_hist_dct["20260310T065310"]  #
 model_opt_hist_dct["20261205T071845"] = model_opt_hist_dct["20260311T110300"]  # 3 beta + 2 alpha
 model_opt_hist_dct["20261205T191602"] = model_opt_hist_dct["20260324T070054"]  # 1 beta + 1 alpha 355 nm
 model_opt_hist_dct["20261206T201646"] = model_opt_hist_dct["20260507T072534"]  # 3 beta + 0 alpha
+# zero-noise retrains (same data and scaling as the matching noise-trained model; the histogram
+# does not depend on the model)
+model_opt_hist_dct["20261209T121611"] = model_opt_hist_dct["20261206T074154"]  # 6 beta + 2 alpha, no training noise
+model_opt_hist_dct["20261209T121821"] = model_opt_hist_dct["20261205T071845"]  # 3 beta + 2 alpha, no training noise
+model_opt_hist_dct["20261209T120618"] = model_opt_hist_dct["20261205T191602"]  # 355 nm, no training noise
+model_opt_hist_dct["20261209T122059"] = model_opt_hist_dct["20261206T201646"]  # 3 beta + 0 alpha, no training noise
 
 # bins re-optimized by optimize_histogram_bins.py (e.g. on noisy validation data)
 hist_bins_source = "model_opt_hist_dct (noise-free optimization)"

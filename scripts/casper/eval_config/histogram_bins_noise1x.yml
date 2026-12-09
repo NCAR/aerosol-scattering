@@ -15,3 +15,12 @@
 20261209T120618:  # 355 nm zero-noise (matches 20261205T191602)
   input_bins: 147
   output_bins: 79
+20261209T121611:  # 6 beta + 2 alpha zero-noise (matches 20261206T074154)
+  input_bins: 41
+  output_bins: 43
+20261209T121821:  # 3 beta + 2 alpha zero-noise (matches 20261205T071845)
+  input_bins: 68
+  output_bins: 43
+20261209T122059:  # 3 beta + 0 alpha zero-noise (matches 20261206T201646)
+  input_bins: 114
+  output_bins: 58
