@@ -86,6 +86,9 @@ parser.add_argument('--models', nargs='+', default=None, help='model timestamps 
 parser.add_argument('--examples-only', action='store_true', help='only compute the example PDFs')
 parser.add_argument('--noise-mult', type=float, default=noise_mult, help='observation noise multiplier on train_noise_frac')
 parser.add_argument('--save-path', default=save_data_path)
+parser.add_argument('--noise-ref-model', default=None,
+                    help='take the observation noise (train_noise_frac) from this model, '
+                         'e.g. the matching noise-trained model when evaluating a zero-noise model')
 parser.add_argument('--bins-file', default=None,
                     help='yaml of histogram bins per model from optimize_histogram_bins.py (overrides model_opt_hist_dct)')
 args = parser.parse_args()
@@ -354,7 +357,15 @@ for m_idx, model_str in enumerate(model_str_lst):
     y_test = y_scaler.scale(np.log(test_label_arr.values))
 
     # observation noise (see noise_mult above)
-    base_frac = np.array(data.get_input_noise_frac(conf, 'train_noise_frac'))
+    if args.noise_ref_model is not None:
+        ref_conf_noise = yaml.safe_load(open(os.path.join(os.path.dirname(evid_nn.__file__), '..', 'models',
+                                        f"hyper_best_{args.noise_ref_model}_poly_nn_model_config.yaml")))
+        assert all(ref_conf_noise['data']['wavelength_inputs'].get(v, {}).get('wavelength_lst') == c['wavelength_lst']
+                   for v, c in conf['data']['wavelength_inputs'].items()), 'noise_ref_model has different inputs'
+        base_frac = np.array(data.get_input_noise_frac(ref_conf_noise, 'train_noise_frac'))
+        print(f"observation noise from model {args.noise_ref_model}: {base_frac.tolist()}")
+    else:
+        base_frac = np.array(data.get_input_noise_frac(conf, 'train_noise_frac'))
     noise_sigma = np.log(1 + base_frac).reshape(1, -1) / np.reshape(x_scaler.gain, (1, -1))
     if noise_mult != 0:
         if np.all(noise_sigma == 0):
@@ -396,6 +407,7 @@ for m_idx, model_str in enumerate(model_str_lst):
                         'nll_offset_unit_space':nll_offset_unit_space,
                         'noise_multiplier':noise_mult,
                         'base_noise_frac':base_frac.tolist(),
+                        'noise_ref_model':args.noise_ref_model or '',
                         'test_noise_seed':test_noise_seed,
                         'hist_noise_seed':hist_noise_seed,
                         'histogram_input_bins':model_opt_hist_dct[model_str]["input_bins"],

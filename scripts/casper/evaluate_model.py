@@ -227,6 +227,17 @@ def evaluate_model(model_str, ec, device):
     # ---- observation noise ----
     if ec.get('base_noise_frac') is not None:
         base_frac = np.array(ec['base_noise_frac'], dtype=float)
+    elif ec.get('noise_ref_model'):
+        # noise level from another (noise-trained) model, e.g. to evaluate a zero-noise model
+        ref_dir = ec.get('model_path') or os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'models'))
+        ref_file = os.path.join(ref_dir, f"{ec['model_name_str']}_{ec['noise_ref_model']}_poly_nn_model_config.yaml")
+        with open(ref_file) as f:
+            ref_conf = yaml.safe_load(f)
+        same_inputs = all(ref_conf['data']['wavelength_inputs'].get(v, {}).get('wavelength_lst') == c['wavelength_lst']
+                          for v, c in conf['data']['wavelength_inputs'].items())
+        assert same_inputs, f"noise_ref_model {ec['noise_ref_model']} has different inputs than {model_str}"
+        base_frac = np.array(data.get_input_noise_frac(ref_conf, 'train_noise_frac'))
+        print(f"observation noise from model {ec['noise_ref_model']}: {base_frac.tolist()}")
     else:
         base_frac = np.array(data.get_input_noise_frac(conf, 'train_noise_frac'))
     sigma = np.log(1 + base_frac).reshape(1, -1) / x_gain
@@ -299,7 +310,7 @@ def evaluate_model(model_str, ec, device):
         if ens_size > 0:
             ds['ens_std_width'] = xr.DataArray(ens_sigma.cpu().numpy().squeeze(), dims=('input_vars',), attrs={'description': 'standard deviation of ensemble perturbations (scaled inputs)'})
         ds.attrs.update({'model': model_str, 'eval_dataset': ec['eval_dataset'], 'eval_file': eval_file,
-                         'noise_multiplier': k, 'base_noise_frac': base_frac.tolist(), 'noise_seed': ec.get('noise_seed', 2027),
+                         'noise_multiplier': k, 'base_noise_frac': base_frac.tolist(), 'noise_ref_model': ec.get('noise_ref_model') or '', 'noise_seed': ec.get('noise_seed', 2027),
                          'sample_stride': stride, 'ensemble_size': ens_size, 'ensemble_width': ec.get('ensemble_width', 0.0),
                          'inputs': ', '.join(input_str_lst), 'outputs': ', '.join(output_str_lst),
                          'y_gain': np.reshape(y_scaler.gain, (-1,)).tolist(), 'y_bias': np.reshape(y_scaler.bias, (-1,)).tolist(),
@@ -374,11 +385,16 @@ if __name__ == '__main__':
     parser.add_argument('-m', '--models', nargs='+', default=None,
                         help='model timestamps to evaluate (overrides models in the config), '
                              'e.g. to run one model per job in parallel')
+    parser.add_argument('--noise-ref-model', default=None,
+                        help='take the observation noise (train_noise_frac) from this model, '
+                             'e.g. the matching noise-trained model when evaluating a zero-noise model')
     args = parser.parse_args()
     with open(args.config) as f:
         ec = yaml.safe_load(f)
     if args.models:
         ec['models'] = args.models
+    if args.noise_ref_model:
+        ec['noise_ref_model'] = args.noise_ref_model
 
     is_cuda = torch.cuda.is_available()
     device = torch.device(torch.cuda.current_device()) if is_cuda else torch.device('cpu')

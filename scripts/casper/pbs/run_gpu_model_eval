@@ -27,8 +27,9 @@ cd $HOME/Python/aerosol-scattering/scripts/casper/
 
 ### Run the executable
 # optional: qsub -v EVAL_MODELS="<timestamp> [<timestamp> ...]" to override the models in the config
+#           qsub -v EVAL_MODELS="<ts>",EVAL_ARGS="--noise-ref-model <noise-trained ts>" for extra arguments
 if [ -n "$EVAL_MODELS" ]; then
-    python -u evaluate_model.py -c eval_config/evaluate_model.yml --models $EVAL_MODELS
+    python -u evaluate_model.py -c eval_config/evaluate_model.yml --models $EVAL_MODELS $EVAL_ARGS
 else
-    python -u evaluate_model.py -c eval_config/evaluate_model.yml
+    python -u evaluate_model.py -c eval_config/evaluate_model.yml $EVAL_ARGS
 fi
