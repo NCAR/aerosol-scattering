@@ -191,6 +191,77 @@ def print_summary(summ, k, output_names, levels, prefix=''):
     print(f'  joint HPD coverage of nominal {lv}% regions: {cov}%   KS: {summ["hpd_ks"]:.3f}')
 
 
+def evaluate_clean_ensemble(model, model_str, ec, x_eval, y_eval, sigma, base_frac, stride, n_total,
+                            sample_coords, input_str_lst, output_str_lst, y_scaler, eval_file,
+                            x_grid, q_tnsr, percentiles, npct, current_time_str, device):
+    """
+    input-uncertainty ensemble on clean inputs (the original paper analysis):
+    for each noise multiplier k > 0 the PDF is the average of ensemble_size PDFs
+    evaluated at x + k * sigma_train * eps (Gaussian, per-input sigma_train from
+    train_noise_frac or the noise reference model).  This describes the spread of
+    solutions implied by input uncertainty; it is not used for calibration checks.
+
+    Writes ensemble_analysis_<model>_<dataset>_ens<k>x.nc with the n_ens_* / r_ens_*
+    variables of the previous analysis files.  data_index holds the indices of the
+    evaluated samples in the full evaluation set (sample_stride subsampling).
+    """
+    dtype = model.dtype
+    ens_size = int(ec.get('ensemble_size', 25)) or 25
+    bs = int(ec['batch_size'])
+    data_index = np.arange(n_total)[::stride]
+    n_samp = x_eval.shape[0]
+    f32 = lambda a: np.asarray(a, dtype=np.float32)
+    torch.manual_seed(ec.get('ensemble_seed', 2030))
+    for k in ec['noise_multipliers']:
+        if k == 0:
+            continue
+        ens_sigma = torch.tensor(k * sigma, dtype=dtype, device=device)
+        res = {}
+        with torch.no_grad():
+            for s in tqdm.tqdm(range(0, n_samp, bs), miniters=100, desc=f'clean-input ensemble x{k:g}'):
+                xb = torch.tensor(x_eval[s:s+bs], dtype=dtype, device=device)
+                yb = torch.tensor(y_eval[s:s+bs], dtype=dtype, device=device)
+                pdf_ens = None
+                p_true_ens = torch.zeros(xb.shape[0], dtype=dtype, device=device)
+                for _ in range(ens_size):
+                    xe = xb + torch.randn_like(xb) * ens_sigma
+                    p = model.output_pdf(xe)
+                    pdf_ens = p if pdf_ens is None else pdf_ens + p
+                    p_true_ens += model.fpdf(model.net(xe), yb)
+                for name, t in analyze_pdf(pdf_ens/ens_size, p_true_ens/ens_size, yb, x_grid, q_tnsr).items():
+                    res.setdefault(name, []).append(t.cpu().numpy())
+        r = {name: np.concatenate(a, axis=0) for name, a in res.items()}
+
+        ds = xr.Dataset(coords={'data_index': data_index, 'percentiles': percentiles, 'input_vars': input_str_lst})
+        for c, v in sample_coords.items():
+            ds = ds.assign_coords({c: ('data_index', v)})
+        ds['in_data'] = xr.DataArray(f32(x_eval), dims=('data_index', 'input_vars'),
+                                     attrs={'description': 'scaled NN inputs (clean; perturbations only inside the ensemble)'})
+        ds['n_act'] = xr.DataArray(f32(y_eval[:, 0]), dims=('data_index',), attrs={'description': f'actual {output_str_lst[0]} (scaled)'})
+        ds['r_act'] = xr.DataArray(f32(y_eval[:, 1]), dims=('data_index',), attrs={'description': f'actual {output_str_lst[1]} (scaled)'})
+        desc = ' (clean-input ensemble)'
+        for o, lab in ((1, 'n'), (2, 'r')):
+            ds[f'{lab}_ens_centroid'] = xr.DataArray(f32(r[f'mean{o}']), dims=('data_index',), attrs={'description': f'mean of {output_str_lst[o-1]} marginal (scaled){desc}'})
+            ds[f'{lab}2_ens_centroid'] = xr.DataArray(f32(r[f'second{o}']), dims=('data_index',), attrs={'description': f'second moment of {output_str_lst[o-1]} marginal (scaled){desc}'})
+            ds[f'{lab}_ens_interval'] = xr.DataArray(f32(r[f'q{o}'][:, :npct]), dims=('data_index', 'percentiles'), attrs={'description': f'{output_str_lst[o-1]} at each percentile of the marginal CDF (scaled){desc}'})
+            ds[f'{lab}_ens_median'] = xr.DataArray(f32(r[f'q{o}'][:, npct]), dims=('data_index',), attrs={'description': f'median of {output_str_lst[o-1]} marginal (scaled){desc}'})
+            ds[f'{lab}_ens_pit'] = xr.DataArray(f32(r[f'pit{o}']), dims=('data_index',), attrs={'description': f'PIT of {output_str_lst[o-1]}{desc}; not a calibration check (clean inputs)'})
+        ds['ens_hpd_level'] = xr.DataArray(f32(r['hpd']), dims=('data_index',), attrs={'description': f'joint HPD level of the true label{desc}'})
+        ds['ens_std_width'] = xr.DataArray(ens_sigma.cpu().numpy().squeeze(), dims=('input_vars',),
+                                           attrs={'description': 'standard deviation of ensemble perturbations (scaled inputs)'})
+        ds.attrs.update({'model': model_str, 'eval_dataset': ec['eval_dataset'], 'eval_file': eval_file,
+                         'analysis': 'clean-input ensemble (spread of solutions for input uncertainty); not for calibration',
+                         'noise_multiplier': k, 'ensemble_width_multiplier': k, 'base_noise_frac': base_frac.tolist(),
+                         'noise_ref_model': ec.get('noise_ref_model') or '', 'ensemble_size': ens_size,
+                         'ensemble_seed': ec.get('ensemble_seed', 2030), 'sample_stride': stride,
+                         'inputs': ', '.join(input_str_lst), 'outputs': ', '.join(output_str_lst),
+                         'y_gain': np.reshape(y_scaler.gain, (-1,)).tolist(), 'y_bias': np.reshape(y_scaler.bias, (-1,)).tolist(),
+                         'file_creation_date': current_time_str})
+        fname = os.path.join(ec['save_path'], f"ensemble_analysis_{model_str}_{ec['eval_dataset']}_ens{k:g}x.nc")
+        ds.to_netcdf(fname)
+        print(f'saved {fname}', flush=True)
+
+
 def evaluate_model(model_str, ec, device):
     current_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conf, model = evid_nn.load_poly_nn_model(model_str, name_str=ec['model_name_str'],
@@ -253,6 +324,13 @@ def evaluate_model(model_str, ec, device):
     bs = int(ec['batch_size'])
     os.makedirs(ec['save_path'], exist_ok=True)
     summaries, ens_summaries = [], []
+
+    if ec.get('clean_ensemble'):
+        # spread analysis only (no calibration summary): see evaluate_clean_ensemble
+        evaluate_clean_ensemble(model, model_str, ec, x_eval, y_eval, sigma, base_frac, stride, len(eval_in),
+                                sample_coords, input_str_lst, output_str_lst, y_scaler, eval_file,
+                                x_grid, q_tnsr, percentiles, npct, current_time_str, device)
+        return
 
     for k in ec['noise_multipliers']:
         x_obs = x_eval + k * sigma * eps
@@ -388,6 +466,12 @@ if __name__ == '__main__':
     parser.add_argument('--noise-ref-model', default=None,
                         help='take the observation noise (train_noise_frac) from this model, '
                              'e.g. the matching noise-trained model when evaluating a zero-noise model')
+    parser.add_argument('--clean-ensemble', action='store_true',
+                        help='input-uncertainty ensemble on clean inputs (spread analysis only, no calibration summary); '
+                             'writes ensemble_analysis_<model>_<dataset>_ens<k>x.nc')
+    parser.add_argument('--ensemble-size', type=int, default=None, help='ensemble members (clean ensemble default 25)')
+    parser.add_argument('--sample-stride', type=int, default=None,
+                        help='keep every Nth sample (overrides the config); use N coprime with 28 (e.g. 29)')
     args = parser.parse_args()
     with open(args.config) as f:
         ec = yaml.safe_load(f)
@@ -395,6 +479,13 @@ if __name__ == '__main__':
         ec['models'] = args.models
     if args.noise_ref_model:
         ec['noise_ref_model'] = args.noise_ref_model
+    if args.clean_ensemble:
+        ec['clean_ensemble'] = True
+        ec['ensemble_size'] = args.ensemble_size or 25
+    elif args.ensemble_size is not None:
+        ec['ensemble_size'] = args.ensemble_size
+    if args.sample_stride is not None:
+        ec['sample_stride'] = args.sample_stride
 
     is_cuda = torch.cuda.is_available()
     device = torch.device(torch.cuda.current_device()) if is_cuda else torch.device('cpu')
