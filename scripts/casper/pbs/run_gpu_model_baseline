@@ -26,4 +26,5 @@ echo $HOSTNAME
 cd $HOME/Python/aerosol-scattering/scripts/casper/
 
 ### Run the executable
-python -u test_and_baseline_model_output.py
+# optional: qsub -v BASELINE_ARGS="--models <timestamp> --noise-mult 1" run_gpu_model_baseline
+python -u test_and_baseline_model_output.py $BASELINE_ARGS

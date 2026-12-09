@@ -46,6 +46,8 @@ if is_cuda:
 
 print(f'Preparing to use device {device}')
 
+import argparse
+
 model_path = "$HOME/Python/aerosol-scattering/models/"
 
 save_data_path = "/glade/derecho/scratch/mhayman/aerosol_poly_nn/output_analysis/"
@@ -56,10 +58,42 @@ model_str_lst = [
     # "20260311T110300",  # 3 beta, 2 alpha all refractive indices
     # "20260324T070054",  # 1 beta, 1 alpha 355 nm, all refractive indices
     # "20260327T080000",  # 1 beta, 1 alpha 532 nm, all refractive indices
-    "20260507T072534",  # 3 beta, 0 alpha, all refractive indices
+    # "20260507T072534",  # 3 beta, 0 alpha, all refractive indices
+    "20261205T071845",  # 3 beta + 2 alpha, paper revision
+    "20261205T191602",  # 1 beta + 1 alpha (355 nm), paper revision
+    "20261206T074154",  # 6 beta + 2 alpha, paper revision
+    "20261206T201646",  # 3 beta + 0 alpha, paper revision
 ]
 
-run_example_only = True
+# run_example_only = True:  only compute the example PDFs -> <model>_Model_Eval_PostAnalysis_Examples.nc
+# run_example_only = False: test-set NLL (NN and histogram) plus the examples
+#                           -> <model>_Model_Eval_PostAnalysis.nc and _Examples.nc
+run_example_only = False
+
+# Observation noise added to the inputs: x_obs = x + noise_mult * sigma_train * eps
+# with sigma_train = log(1 + train_noise_frac)/x_gain from the model config
+# (same definition as evaluate_model.py).  The noise is added to the test inputs
+# (seed 2027, the same draws as evaluate_model.py so test samples match the
+# full_aggregate_analysis files) and to the training inputs used to build the
+# histogram baseline (seed 2028), so the histogram estimates p(y | noisy x).
+# noise_mult = 0 reproduces the original noise-free analysis.
+noise_mult = 0.0
+test_noise_seed = 2027
+hist_noise_seed = 2028
+
+parser = argparse.ArgumentParser(description='NN vs histogram baseline NLL on the test data and example PDFs')
+parser.add_argument('--models', nargs='+', default=None, help='model timestamps (overrides model_str_lst)')
+parser.add_argument('--examples-only', action='store_true', help='only compute the example PDFs')
+parser.add_argument('--noise-mult', type=float, default=noise_mult, help='observation noise multiplier on train_noise_frac')
+parser.add_argument('--save-path', default=save_data_path)
+args = parser.parse_args()
+if args.models is not None:
+    model_str_lst = args.models
+run_example_only = run_example_only or args.examples_only
+noise_mult = args.noise_mult
+save_data_path = args.save_path
+print(f"models: {model_str_lst}")
+print(f"run_example_only: {run_example_only}, noise_mult: {noise_mult:g}")
 
 example_count = 10
 
@@ -117,6 +151,15 @@ model_opt_hist_dct = {
         "output_bins": 58
     },
 }
+# Paper-revision models use the same datasets, inputs, x scaling and physical label
+# range as the original models.  The only scaling change is the label margin
+# (labels map to [m, 1-m] instead of [0, 1]), which is removed before binning
+# below, so the bins are physically identical and the optimized counts carry over.
+# These were optimized on noise-free validation data.
+model_opt_hist_dct["20261206T074154"] = model_opt_hist_dct["20260310T065310"]  # 6 beta + 2 alpha
+model_opt_hist_dct["20261205T071845"] = model_opt_hist_dct["20260311T110300"]  # 3 beta + 2 alpha
+model_opt_hist_dct["20261205T191602"] = model_opt_hist_dct["20260324T070054"]  # 1 beta + 1 alpha 355 nm
+model_opt_hist_dct["20261206T201646"] = model_opt_hist_dct["20260507T072534"]  # 3 beta + 0 alpha
 
 # model: 20260310T065310
 # optimal input bins: 53
@@ -190,6 +233,16 @@ for m_idx, model_str in enumerate(model_str_lst):
 
     x_rescale_lst.append(x_scaler)
     y_rescale_lst.append(y_scaler)
+
+    # label margin: scaled labels span [m, 1-m] of the PDF domain [0, 1].
+    # The histogram is binned on the margin-free label u = (y - m)/(1 - 2m) in [0, 1]
+    # so its bins match those of the original (m = 0) models.  NLLs and PDFs are
+    # reported in the model's native scaled space (density over the PDF domain).
+    label_margin = float(conf_reload['save_model']['y_scaler'].get('min_value', 0.0))
+    label_span = 1.0 - 2.0*label_margin
+    # add to NN/histogram NLLs to put them in the margin-free (original model) space
+    nll_offset_unit_space = -2.0*np.log(label_span)
+    print(f"label margin {label_margin:g}, NLL offset to margin-free space {nll_offset_unit_space:g}")
 
     conf_lst.append(conf_reload)
     conf = conf_reload
@@ -289,7 +342,21 @@ for m_idx, model_str in enumerate(model_str_lst):
     x_test = x_scaler.scale(np.log(test_input_arr.values))
     
     y_test = y_scaler.scale(np.log(test_label_arr.values))
-    
+
+    # observation noise (see noise_mult above)
+    base_frac = np.array(data.get_input_noise_frac(conf, 'train_noise_frac'))
+    noise_sigma = np.log(1 + base_frac).reshape(1, -1) / np.reshape(x_scaler.gain, (1, -1))
+    if noise_mult != 0:
+        if np.all(noise_sigma == 0):
+            print('WARNING: train_noise_frac is zero for all inputs; noise_mult has no effect')
+        x_test = x_test + noise_mult*noise_sigma*np.random.default_rng(test_noise_seed).standard_normal(x_test.shape)
+        x_train = x_train + noise_mult*noise_sigma*np.random.default_rng(hist_noise_seed).standard_normal(x_train.shape)
+        print(f"added observation noise x{noise_mult:g}, base_noise_frac {base_frac.tolist()}")
+
+    # margin-free labels for histogram binning
+    u_train = (y_train - label_margin)/label_span
+    u_test = (y_test - label_margin)/label_span
+
     test_dataset = evid_nn.EvidDataset(x_test,y_test,
                                 dtype=dtype,device=device,
                                 **cond_args)
@@ -314,7 +381,16 @@ for m_idx, model_str in enumerate(model_str_lst):
                         'model':model_str,
                         'description':'analysis of NN model performance for aerosol size/concentration inversions',
                         'label_params':', '.join(label_param_lst),
-                        'label_wl':', '.join(label_wl_lst)
+                        'label_wl':', '.join(label_wl_lst),
+                        'label_margin':label_margin,
+                        'nll_offset_unit_space':nll_offset_unit_space,
+                        'noise_multiplier':noise_mult,
+                        'base_noise_frac':base_frac.tolist(),
+                        'test_noise_seed':test_noise_seed,
+                        'hist_noise_seed':hist_noise_seed,
+                        'histogram_input_bins':model_opt_hist_dct[model_str]["input_bins"],
+                        'histogram_output_bins':model_opt_hist_dct[model_str]["output_bins"],
+                        'created':datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     })
 
 
@@ -346,7 +422,9 @@ for m_idx, model_str in enumerate(model_str_lst):
     x_bins = np.clip(np.floor(x_train * hist_in_pt).astype(int), 0, hist_in_pt - 1)
             
     # 2. Digitize Outputs
-    y_bins = np.clip(np.floor(y_train * hist_out_pt).astype(int), 0, hist_out_pt - 1)
+    y_bins = np.clip(np.floor(u_train * hist_out_pt).astype(int), 0, hist_out_pt - 1)
+    # output bin width in the model's native scaled space (histogram density = prob/dy_bin^2)
+    dy_bin = label_span/hist_out_pt
 
     
     # 3. Stack inputs and outputs into a single array of shape (N_samples, D_in + D_out)
@@ -359,7 +437,7 @@ for m_idx, model_str in enumerate(model_str_lst):
     if not run_example_only:
         # 1. Digitize validation inputs and outputs
         x_valid_bins = np.clip(np.floor(in_data * hist_in_pt).astype(int), 0, hist_in_pt - 1)
-        y_valid_bins = np.clip(np.floor(out_label * hist_out_pt).astype(int), 0, hist_out_pt - 1)
+        y_valid_bins = np.clip(np.floor(u_test * hist_out_pt).astype(int), 0, hist_out_pt - 1)
 
 
         # 2. Stack them into a single array of shape (N_samples, D_in + D_out)
@@ -419,7 +497,7 @@ for m_idx, model_str in enumerate(model_str_lst):
         # when the histogram is zero at the target location, this presents a problem for using the histogram to evaluate the NLL
         eval_idx = np.where(conditional_prob > 0)
         hist_nll = np.ones(conditional_prob.size)*1e10
-        hist_nll[eval_idx] = -np.log(conditional_prob[eval_idx]/(1.0/hist_out_pt)**2)  # use sum (instead of mean) to penalize missing data points that aren't included?
+        hist_nll[eval_idx] = -np.log(conditional_prob[eval_idx]/dy_bin**2)  # use sum (instead of mean) to penalize missing data points that aren't included?
         print(f"input bins {hist_in_pt}, output bins {hist_out_pt}: {np.sum(hist_nll[eval_idx])}")
 
 
@@ -442,7 +520,8 @@ for m_idx, model_str in enumerate(model_str_lst):
                                                 dims=('test_data',),
                                                 attrs={'description':'Negative log-likelihood of test data evaluated against a histogram estimate of the PDF.  Use test_eval_idx to filter out cases where no histogram data exists',
                                                         'input_bins':hist_in_pt,
-                                                        'output_bins':hist_out_pt,})
+                                                        'output_bins':hist_out_pt,
+                                                        'pdf_space':'model native scaled labels (PDF domain [0,1]); add nll_offset_unit_space for the margin-free space of the original models',})
         ds_output['test_eval_idx'] = xr.DataArray(conditional_prob > 0,
                                                 dims=('test_data',),
                                                 attrs={'description':'Set to 1 where histogame data is valid.  0 where histogram data is not valid due to lack of data points.',
@@ -450,6 +529,7 @@ for m_idx, model_str in enumerate(model_str_lst):
         ds_output['test_nn_nll'] = xr.DataArray(y_pred,
                                                 dims=('test_data',),
                                                 attrs={'description':'Negative log-likelihood of test data evaluated against a NN estimate of the PDF',
+                                                        'pdf_space':'model native scaled labels (PDF domain [0,1]); add nll_offset_unit_space for the margin-free space of the original models',
                                                         })
 
     # h_in_cnt_lst.append(hist_in_pt)
@@ -604,12 +684,13 @@ for m_idx, model_str in enumerate(model_str_lst):
         # Populate the grid with the counts we found
         if len(output_counts) > 0:
             hist_2d[output_coords[:, 0], output_coords[:, 1]] = output_counts
-            hist_2d = hist_2d/np.sum(output_counts)/(1.0/hist_out_pt)**2
+            hist_2d = hist_2d/np.sum(output_counts)/dy_bin**2
 
         h_pdf_lst.append(hist_2d[np.newaxis,...])
     h_pdf_arr_lst.append(np.concatenate(h_pdf_lst,axis=0))
 
-    x_h_plt = np.arange(model_opt_hist_dct[model_str]['output_bins'])/model_opt_hist_dct[model_str]['output_bins']
+    # lower bin edges in native scaled space
+    x_h_plt = label_margin + label_span*np.arange(model_opt_hist_dct[model_str]['output_bins'])/model_opt_hist_dct[model_str]['output_bins']
     hist_ax = np.exp(y_rescale_lst[m_idx].unscale(np.stack([x_h_plt,x_h_plt],axis=1)))
 
     
@@ -634,11 +715,14 @@ for m_idx, model_str in enumerate(model_str_lst):
                                                     'description':'Histogram estimated PDF outputs for example cases',
                                                 }
                                                )
-    if run_example_only:
-        save_file_name = model_str+"_Model_Eval_PostAnalysis_Examples.nc"
-    else:
-        save_file_name = model_str+"_Model_Eval_PostAnalysis.nc"
-    print("Saving file "+save_file_name+" to the path")
-    print("   "+save_data_path)
-    ds_output.to_netcdf(os.path.join(save_data_path,save_file_name))
+    noise_suffix = "" if noise_mult == 0 else f"_noise{noise_mult:g}x"
+    save_lst = [(model_str+"_Model_Eval_PostAnalysis_Examples"+noise_suffix+".nc",
+                 ds_output.drop_vars([v for v in ['test_hist_nll','test_eval_idx','test_nn_nll'] if v in ds_output]))]
+    if not run_example_only:
+        save_lst.append((model_str+"_Model_Eval_PostAnalysis"+noise_suffix+".nc", ds_output))
+    os.makedirs(save_data_path, exist_ok=True)
+    for save_file_name, ds_save in save_lst:
+        print("Saving file "+save_file_name+" to the path")
+        print("   "+save_data_path)
+        ds_save.to_netcdf(os.path.join(save_data_path,save_file_name))
     print("done")
