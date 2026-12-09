@@ -350,7 +350,7 @@ def evaluate_model(model_str, ec, device):
         for name, (dims, desc) in descriptions.items():
             sds[pre+name] = xr.DataArray(np.stack([s[name] for s in summ_lst]), dims=dims, attrs={'description': desc})
     sds.attrs.update({'model': model_str, 'eval_dataset': ec['eval_dataset'], 'eval_file': eval_file,
-                      'n_samples': n_samp, 'sample_stride': stride, 'base_noise_frac': base_frac.tolist(),
+                      'n_samples': n_samp, 'sample_stride': stride, 'base_noise_frac': base_frac.tolist(), 'noise_ref_model': ec.get('noise_ref_model') or '',
                       'noise_seed': ec.get('noise_seed', 2027), 'inputs': ', '.join(input_str_lst),
                       'file_creation_date': current_time_str})
     fname = os.path.join(ec['save_path'], f"calibration_summary_{model_str}_{ec['eval_dataset']}.nc")
