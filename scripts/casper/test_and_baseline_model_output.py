@@ -86,6 +86,8 @@ parser.add_argument('--models', nargs='+', default=None, help='model timestamps 
 parser.add_argument('--examples-only', action='store_true', help='only compute the example PDFs')
 parser.add_argument('--noise-mult', type=float, default=noise_mult, help='observation noise multiplier on train_noise_frac')
 parser.add_argument('--save-path', default=save_data_path)
+parser.add_argument('--bins-file', default=None,
+                    help='yaml of histogram bins per model from optimize_histogram_bins.py (overrides model_opt_hist_dct)')
 args = parser.parse_args()
 if args.models is not None:
     model_str_lst = args.models
@@ -160,6 +162,14 @@ model_opt_hist_dct["20261206T074154"] = model_opt_hist_dct["20260310T065310"]  #
 model_opt_hist_dct["20261205T071845"] = model_opt_hist_dct["20260311T110300"]  # 3 beta + 2 alpha
 model_opt_hist_dct["20261205T191602"] = model_opt_hist_dct["20260324T070054"]  # 1 beta + 1 alpha 355 nm
 model_opt_hist_dct["20261206T201646"] = model_opt_hist_dct["20260507T072534"]  # 3 beta + 0 alpha
+
+# bins re-optimized by optimize_histogram_bins.py (e.g. on noisy validation data)
+hist_bins_source = "model_opt_hist_dct (noise-free optimization)"
+if args.bins_file is not None:
+    with open(args.bins_file) as f:
+        model_opt_hist_dct.update(yaml.safe_load(f))
+    hist_bins_source = os.path.abspath(args.bins_file)
+    print(f"histogram bins from {hist_bins_source}")
 
 # model: 20260310T065310
 # optimal input bins: 53
@@ -390,6 +400,7 @@ for m_idx, model_str in enumerate(model_str_lst):
                         'hist_noise_seed':hist_noise_seed,
                         'histogram_input_bins':model_opt_hist_dct[model_str]["input_bins"],
                         'histogram_output_bins':model_opt_hist_dct[model_str]["output_bins"],
+                        'histogram_bins_source':hist_bins_source,
                         'created':datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     })
 
@@ -716,6 +727,8 @@ for m_idx, model_str in enumerate(model_str_lst):
                                                 }
                                                )
     noise_suffix = "" if noise_mult == 0 else f"_noise{noise_mult:g}x"
+    if args.bins_file is not None:
+        noise_suffix += "_optbins"
     save_lst = [(model_str+"_Model_Eval_PostAnalysis_Examples"+noise_suffix+".nc",
                  ds_output.drop_vars([v for v in ['test_hist_nll','test_eval_idx','test_nn_nll'] if v in ds_output]))]
     if not run_example_only:
