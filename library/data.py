@@ -1,5 +1,78 @@
+import numpy as np
 import pandas as pd
 import xarray as xr
+
+DEFAULT_VALID_NOISE_SEED = 2026
+
+
+def get_input_noise_frac(conf, key='train_noise_frac', fallback_key=None):
+    """
+    Returns the list of fractional input noise levels, ordered the same way as
+    the input channels created by build_training_array (wavelength inputs in
+    config order, then input_cols with zero noise).
+
+    key: str
+        config key under each conf['data']['wavelength_inputs'][var] to read
+    fallback_key: str
+        key to use for a variable when `key` is not present for it
+        (e.g. valid_noise_frac falls back to train_noise_frac).
+        If neither is present the noise is 0.
+    """
+    frac_lst = []
+    for var in conf['data']['wavelength_inputs']:
+        var_conf = conf['data']['wavelength_inputs'][var]
+        if key in var_conf:
+            var_frac = var_conf[key]
+        elif fallback_key is not None and fallback_key in var_conf:
+            var_frac = var_conf[fallback_key]
+        else:
+            var_frac = None
+        for wl_idx, _ in enumerate(var_conf['wavelength_lst']):
+            frac_lst.append(0.0 if var_frac is None else float(var_frac[wl_idx]))
+    for _ in conf['data']['input_cols']:
+        frac_lst.append(0.0)
+    return frac_lst
+
+
+def fixed_noise_validation_set(x_valid, y_valid, conf, x_gain):
+    """
+    Creates a deterministic validation set: an optional fixed random subset
+    with a fixed realization of Gaussian input noise added.
+
+    The noise and subset come from a dedicated numpy Generator seeded by
+    conf['data']['valid_noise_seed'] (default DEFAULT_VALID_NOISE_SEED), so they
+    are identical across hyperparameter trials and do not depend on (or disturb)
+    the global torch/numpy RNG state used for training.
+
+    The noise level per input is conf['data']['wavelength_inputs'][var]['valid_noise_frac'],
+    falling back to 'train_noise_frac'.  Noise is applied in the scaled log space
+    as log(1+frac)/x_gain, matching the training noise injection.
+
+    x_valid: np.ndarray (N, C)  scaled log inputs
+    y_valid: np.ndarray (N, L)  scaled log labels
+    conf: dict  model configuration
+    x_gain: gain of the input scaler (x_scaler.gain), broadcastable to (1, C)
+
+    conf['data']['valid_max_samples'] (optional int): if set and smaller than N,
+        a fixed random subset of that many samples is used.
+
+    returns x_valid_noisy, y_valid (subset if requested)
+    """
+    seed = conf['data'].get('valid_noise_seed', DEFAULT_VALID_NOISE_SEED)
+    rng = np.random.default_rng(seed)
+
+    max_samples = conf['data'].get('valid_max_samples', None)
+    if max_samples is not None and max_samples < x_valid.shape[0]:
+        subset_idx = np.sort(rng.choice(x_valid.shape[0], size=int(max_samples), replace=False))
+        x_valid = x_valid[subset_idx, :]
+        y_valid = y_valid[subset_idx, :]
+
+    valid_frac = np.array(get_input_noise_frac(conf, 'valid_noise_frac', fallback_key='train_noise_frac'))
+    valid_noise_std = np.log(1 + valid_frac)[np.newaxis, :] / np.reshape(x_gain, (1, -1))
+
+    x_valid_noisy = x_valid + rng.standard_normal(x_valid.shape) * valid_noise_std
+
+    return x_valid_noisy, y_valid
 
 def transpose_and_flatten_data_array(da: xr.DataArray,flattened_dim_name:str = None) -> xr.DataArray:
     """
@@ -197,6 +270,9 @@ def build_training_array(ds, conf):
         da = ds[var]
         input_lst.append(_prepare_and_flatten(da, 'input_vars'))
         input_str_lst.append(var)
+        # no noise injection on non-wavelength inputs.  Keeps the noise list
+        # aligned with the input channels.
+        input_uncert_frac_lst.append(0.0)
 
     train_input_arr = xr.concat(input_lst, pd.Index(input_str_lst, name='input_vars'))
 

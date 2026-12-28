@@ -4,6 +4,7 @@ import os
 from collections import defaultdict
 
 import numpy as np
+import optuna
 import pandas as pd
 import torch
 import torch.distributed as dist
@@ -93,11 +94,8 @@ class Trainer:
                 with autocast(enabled=amp):
                     # (x,label_data) in enumerate(valid_loader):
                     # (x,label_data) = next(iter(valid_dataloader))
-                    y_pred = self.model(x+x_noise,label_data)
-
-                
-
-                    loss = y_pred.mean()
+                    # per-sample mean NLL so the loss scale does not depend on batch size
+                    loss = self.model(x+x_noise,label_data,reduction='mean')
                     # y_pred = self.model(x)
                     # y_pred_mask = y_pred[:, 0]
                     # y_pred_depth = y_pred[:, 1]
@@ -186,50 +184,39 @@ class Trainer:
 
         self.model.eval()
 
-        input_noise_tnsr = conf['data']['training_input_noise']
-
-        valid_batches_per_epoch = conf['trainer']['valid_batches_per_epoch']
+        # Validation inputs already carry a fixed, seeded noise realization
+        # (see data.fixed_noise_validation_set), so no noise is drawn here.
+        # Validation is always a full pass over the validation loader so the
+        # samples evaluated do not depend on batch size.  Control the size of
+        # the validation set with conf['data']['valid_max_samples'].
         # distributed = True if conf["trainer"]["mode"] in ["fsdp", "ddp"] else False
         distributed = False
 
         results_dict = defaultdict(list)
 
-        # set up a custom tqdm
-        valid_batches_per_epoch = (
-            valid_batches_per_epoch if 0 < valid_batches_per_epoch < len(valid_loader) else len(valid_loader)
-        )
-
         batch_group_generator = tqdm.tqdm(
-            range(valid_batches_per_epoch), total=valid_batches_per_epoch, leave=True
+            range(len(valid_loader)), total=len(valid_loader), leave=True
         )
 
+        nll_total = 0.0
+        sample_count = 0
         with torch.no_grad():
             for k, (x,label_data) in enumerate(valid_loader):
-                # (x,label_data) = next(iter(valid_dataloader))
-                x_noise = torch.randn(x.shape, device = x.device, dtype = x.dtype)*input_noise_tnsr
-                y_pred = self.model(x+x_noise,label_data)
-
-                
-
-                loss = y_pred.mean()
-
-                for key, _loss in zip(["loss",], [loss,]):
-                    batch_loss = torch.Tensor([_loss.mean().item()]).cuda(self.device)
-                    if distributed:
-                        torch.distributed.barrier()
-                    results_dict[f"valid_{key}"].append(batch_loss[0].item())
+                nll = self.model(x,label_data,reduction='none')
+                nll_total += nll.sum().item()
+                sample_count += nll.shape[0]
 
                 # agg the results
                 to_print = "Epoch (valid): {} loss: {:.6f}".format(
                     epoch,
-                    np.mean(results_dict["valid_loss"]),
+                    nll_total/sample_count,
                 )
 
                 batch_group_generator.update(1)
                 batch_group_generator.set_description(to_print)
 
-                if k >= valid_batches_per_epoch and k > 0:
-                    break
+        # exact per-sample mean NLL over the whole validation set
+        results_dict["valid_loss"].append(nll_total/sample_count)
 
         # Shutdown the progbar
         batch_group_generator.close()
@@ -258,6 +245,7 @@ class Trainer:
         trial=False
     ):
         save_loc = conf['save_loc']
+        os.makedirs(save_loc, exist_ok=True)  # checkpoint.pt, best.pt and training_log.csv go here
         start_epoch = 0 # conf['trainer']['start_epoch']
         epochs = conf['trainer']['max_epochs']
 
@@ -271,6 +259,12 @@ class Trainer:
                 if key == "index":
                     continue
                 results_dict[key] = list(saved_results[key])
+
+        # best weights seen so far (non-trial runs); restored into the model after training
+        # so the returned/saved model corresponds to the best validation epoch, not the last
+        best_valid_loss = np.inf
+        best_model_state = None
+        best_model_epoch = None
 
         for epoch in range(start_epoch, epochs):
 
@@ -389,6 +383,16 @@ class Trainer:
             # if conf['trainer']['use_scheduler'] and conf['trainer']['scheduler']['scheduler_type'] == "plateau":
             scheduler.step(results_dict["valid_loss"][-1])
 
+            # Keep the best model (lowest validation loss) in memory and on disk.
+            # Validation does not change the weights, so the state checkpointed above
+            # is the state that produced this validation loss.
+            if not trial and results_dict["valid_loss"][-1] < best_valid_loss:
+                best_valid_loss = results_dict["valid_loss"][-1]
+                best_model_epoch = epoch
+                best_model_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                torch.save(state_dict, f"{save_loc}/best.pt")
+                logging.info(f"New best validation loss {best_valid_loss:.6f} at epoch {epoch}; saved {save_loc}/best.pt")
+
 #             # Save the best model so far
 #             if not trial:
 
@@ -408,6 +412,8 @@ class Trainer:
 
             # Save the dataframe to disk
             if trial:
+                # echo-opt creates trial_results, but echo-run alone may not
+                os.makedirs(f"{save_loc}/trial_results", exist_ok=True)
                 df.to_csv(
                     f"{save_loc}/trial_results/training_log_{trial.number}.csv",
                     index=False,
@@ -415,10 +421,16 @@ class Trainer:
             else:
                 df.to_csv(f"{save_loc}/training_log.csv", index=False)
 
-            # Report result to the trial
+            # Report the validation loss to the Optuna trial so the study's pruner
+            # (optuna:pruner in the hyperparameter config) can stop unpromising
+            # trials early.  The validation loss is deterministic and per-sample,
+            # so it is comparable across trials at the same epoch.
             if trial:
-                trial.report
-                pass
+                trial.report(results_dict["valid_loss"][-1], step=epoch)
+                if trial.should_prune():
+                    logging.info(f"Trial {trial.number} pruned at epoch {epoch} "
+                                 f"(valid_loss {results_dict['valid_loss'][-1]:.6f})")
+                    raise optuna.TrialPruned()
 
             # Stop training if we have not improved after X epochs (stopping patience)
             best_epoch = [
@@ -437,6 +449,12 @@ class Trainer:
         ][0]
 
         result = {k: v[best_epoch] for k, v in results_dict.items()}
+
+        # restore the best weights so the model left in memory (and saved afterwards) is the best epoch
+        if best_model_state is not None:
+            self.model.load_state_dict(best_model_state)
+            logging.info(f"Restored model weights from best epoch {best_model_epoch} "
+                         f"(valid_loss {best_valid_loss:.6f}); last epoch was {epoch}")
 
         # keep the results history as a property of the class so they can be accessed outside of
         # the method
